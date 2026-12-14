@@ -2,6 +2,7 @@
  * Procfs is denied except synthetic records and guarded-tree process data.
  * Requires the launcher's namespaces; not a hardware-anonymity boundary. */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/audit.h>
@@ -10,6 +11,7 @@
 #include <linux/openat2.h>
 #include <linux/seccomp.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <sched.h>
@@ -54,6 +56,7 @@ static volatile pid_t target_pid;
 static int block_log = -1;
 static unsigned long long start_ticks;
 static time_t start_seconds;
+static int offline;
 
 static int proc_number(pid_t pid, const char *field, int base) {
     char name[80], line[256];
@@ -177,6 +180,35 @@ static int parse_memory_limit(void) {
     return 0;
 }
 
+/* Read the offline mode. */
+static void parse_offline(void) {
+    const char *value = getenv("OPENCODE_GUARD_OFFLINE");
+    if (value && !strcmp(value, "1"))
+        offline = 1;
+}
+
+/* Offline verdict for one socket address: 0 allows it, otherwise an errno. */
+static int offline_verdict(int family, const uint8_t *b) {
+    static const uint8_t zeros[16] = {0};
+    if (family == AF_INET6 && !memcmp(b, zeros, 10) &&
+        b[10] == 0xFF && b[11] == 0xFF) {
+        family = AF_INET;                               /* IPv4-mapped */
+        b += 12;
+    }
+    if (family == AF_INET)
+        return b[0] == 127 || b[0] == 10 ||            /* loopback, 10/8 */
+               b[0] == 169 ||                          /* link-local */
+               (b[0] == 172 && (b[1] & 0xF0) == 0x10) ||   /* 172.16/12 */
+               (b[0] == 192 && b[1] == 168) ||         /* 192.168/16 */
+               (b[0] == 100 && (b[1] & 0xC0) == 0x40)     /* 100.64/10 */
+                   ? 0 : EHOSTUNREACH;
+    if (!memcmp(b, zeros, 15) && b[15] < 2)
+        return 0;                                       /* :: and ::1 */
+    return (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) ||   /* fe80::/10 */
+           b[0] == 0xFC || b[0] == 0xFD                 /* fc00::/7 */
+               ? 0 : EHOSTUNREACH;
+}
+
 /* Ask the guard to check file opens and hide host-only details. */
 #define DENY_SYSCALL(n) \
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_##n, 0, 1), \
@@ -280,6 +312,9 @@ static const struct sock_filter filter[] = {
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
 };
 
+/* Built at startup when offline mode appends the connection rules. */
+static struct sock_filter offline_filter[sizeof(filter) / sizeof(*filter) + 6];
+
 /* ---- Read the command's request and process details ---- */
 
 /* Check that a file request is still current. */
@@ -317,6 +352,23 @@ static int target_memory(pid_t pid, uint64_t addr, void *buf, size_t len, int to
         done += (size_t)n;
     }
     return 0;
+}
+
+/* Inspect one address argument of a guarded connect, sendto or sendmsg. */
+static int check_offline_address(pid_t pid, uint64_t address, uint64_t length) {
+    if (!offline || !address || length < 2)
+        return 0;
+    uint8_t storage[24] = {0};                     /* sockaddr_in6 covers both families */
+    if (target_memory(pid, address, storage,
+                      length < sizeof(storage) ? length : sizeof(storage), 0))
+        return 0;
+    uint16_t family;
+    memcpy(&family, storage, sizeof(family));
+    if (family == AF_INET)
+        return offline_verdict(AF_INET, storage + 4);
+    if (family == AF_INET6)
+        return offline_verdict(AF_INET6, storage + 8);
+    return 0;                                      /* unix sockets and netlink */
 }
 
 /* Safely copy a file name from the command. */
@@ -900,6 +952,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "guard: invalid OPENCODE_GUARD_MEMORY\n");
         return 1;
     }
+    parse_offline();
     start_ticks = clock_ticks();
     start_seconds = time(NULL);
     const char *log_path = getenv("OPENCODE_GUARD_LOG");
@@ -934,6 +987,21 @@ int main(int argc, char **argv) {
     struct sigaction action = {.sa_handler = child_done};
     sigemptyset(&action.sa_mask);
     sigaction(SIGCHLD, &action, NULL);
+    /* Append the connection rules to the static filter when offline. */
+    size_t filter_length = sizeof(filter) / sizeof(filter[0]);
+    struct sock_filter *active_filter = (struct sock_filter *)filter;
+    if (offline) {
+        const struct sock_filter rules[] = {
+            BROKER_SYSCALL(connect),
+            BROKER_SYSCALL(sendto),
+            BROKER_SYSCALL(sendmsg),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        memcpy(offline_filter, filter, (filter_length - 1) * sizeof(*filter));
+        memcpy(offline_filter + filter_length - 1, rules, sizeof(rules));
+        active_filter = offline_filter;
+        filter_length += sizeof(rules) / sizeof(*rules);
+    }
     /* Adopt detached Wine servers even when Docker's init is PID 1. */
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
         perror("guard: subreaper");
@@ -949,8 +1017,8 @@ int main(int argc, char **argv) {
             _exit(125);
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
             _exit(125);
-        struct sock_fprog program = {.len = sizeof(filter) / sizeof(filter[0]),
-                                     .filter = (struct sock_filter *)filter};
+        struct sock_fprog program = {.len = filter_length,
+                                     .filter = active_filter};
         int listener = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
                                SECCOMP_FILTER_FLAG_NEW_LISTENER, &program);
         if (listener < 0) {
@@ -1068,6 +1136,19 @@ int main(int argc, char **argv) {
             if (req->data.args[0])
                 resp->error = -target_memory(req->pid, req->data.args[0], &info, sizeof(info), 1);
             resp->val = clock_ticks() - start_ticks;
+        } else if (req->data.nr == (uint32_t)__NR_connect ||
+                   req->data.nr == (uint32_t)__NR_sendto) {
+            uint64_t index = req->data.nr == (uint32_t)__NR_connect ? 1 : 4;
+            resp->error = -check_offline_address(req->pid, req->data.args[index],
+                                                 req->data.args[index + 1]);
+        } else if (req->data.nr == (uint32_t)__NR_sendmsg) {
+            struct msghdr header;
+            resp->error = target_memory(req->pid, req->data.args[1], &header,
+                                        sizeof(header), 0)
+                             ? 0
+                             : -check_offline_address(req->pid,
+                                                      (uint64_t)(uintptr_t)header.msg_name,
+                                                      header.msg_namelen);
         } else if (req->data.nr == (uint32_t)__NR_statfs ||
                    req->data.nr == (uint32_t)__NR_fstatfs) {
             /* Never query backing storage: capacity, usage, fsid and inode

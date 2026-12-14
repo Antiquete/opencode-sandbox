@@ -85,6 +85,7 @@ opencode-sandbox --opencode-model=some-model
 | `--local-login` | Keep logins per project instead of sharing them<br>Default: Shared |
 | `--no-pull` | Use the cached image<br>Default: Pull always |
 | `--no-network` | Request no network<br>Default: Runtime default |
+| `--offline` | Block internet except loopback, private and link-local ranges<br>Default: On demand<br>↳ Requires the guard |
 | `--no-guard` | Disable the guard<br>Default: Guard enabled unless using gVisor |
 | `--runtime=docker` / `--runtime=podman` | Select the runtime<br>Default: Automatic<br>↳ Rootless: Podman → Docker<br>↳ Rootful: Docker + gVisor → Podman → Docker |
 | `--guard=PATH` | Select the guard; empty uses automatic discovery<br>Default: Automatic discovery |

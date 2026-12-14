@@ -169,6 +169,19 @@ esac
         self.assertEqual(args[image + 1:], [])
         self.assertNotIn("Warning", result.stderr)
 
+    def test_offline_requires_guard(self):
+        result, runs = self.launch("--runtime=docker", "--no-guard", "--offline")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--offline mode is only supported with guard", result.stderr)
+        self.assertFalse(runs)
+
+    def test_offline_reaches_the_guard_environment(self):
+        result, runs = self.launch("--runtime=docker", "--offline")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = runs[0]
+        self.assertEqual(args[args.index("OPENCODE_GUARD_OFFLINE=1") - 1], "--env")
+        self.assertIn("Offline:ON", result.stdout)
+
     def test_newest_v2_image_is_resolved(self):
         curl = self.base / "bin/curl"
         curl.write_text('''#!/bin/sh

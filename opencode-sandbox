@@ -142,6 +142,7 @@ CPUS_LIMIT=
 PIDS_LIMIT=1024
 DNS_OPTS=(--dns 1.1.1.1)
 NETWORK=default
+OFFLINE=0
 
 while [ "$#" -gt 0 ]; do
 	case "$1" in
@@ -165,6 +166,10 @@ while [ "$#" -gt 0 ]; do
 		;;
 	--no-guard)
 		GUARD=0
+		shift
+		;;
+	--offline)
+		OFFLINE=1
 		shift
 		;;
 	--local-login)
@@ -324,6 +329,12 @@ if [[ $GUARD == 1 ]]; then
 	fi
 	resolve GUARD_BIN "$GUARD_BIN"
 fi
+
+# Offline filtering runs inside the guard
+if [[ $OFFLINE == 1 && $GUARD != 1 ]]; then
+	echo "Error: --offline mode is only supported with guard." >&2
+	exit 1
+fi
 # --------------------------------------------------------------------------
 
 # --------------------------------------------------------------------------
@@ -437,6 +448,9 @@ if [[ $GUARD == 1 ]]; then
 	CONTAINER_OPTS+=(--entrypoint /opt/opencode-sandbox/guard)
 	CONTAINER_OPTS+=(--env OPENCODE_GUARD_LOG=/root/.local/share/opencode/guard-blocked.log)
 	CONTAINER_OPTS+=(--env OPENCODE_SANDBOX=1)
+	if [[ $OFFLINE == 1 ]]; then
+		CONTAINER_OPTS+=(--env OPENCODE_GUARD_OFFLINE=1)
+	fi
 	OPENCODE_OPTS=(opencode "${OPENCODE_OPTS[@]}")
 fi
 
@@ -491,6 +505,9 @@ status "Image pull" "$PULL"
 [[ $NETWORK == none || $NETWORK == default ]] || status "Network request" "$NETWORK"
 status Guard "$GUARD"
 [[ $GUARD == 0 ]] || status "Guard binary" "$GUARD_BIN"
+if [[ $OFFLINE == 1 ]]; then
+	status Offline 1
+fi
 [[ -z $CONFIG_MODE ]] && status "Edit config" 1 || status "Edit config" 0
 status "Shared login" "$SHARED_LOGIN"
 echo
