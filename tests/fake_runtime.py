@@ -34,6 +34,10 @@ elif args[:2] == ["network", "inspect"] and "--format" in args:
 elif args[:2] == ["network", "inspect"]:
     if os.environ.get("TEST_NET_MISSING") == "1":
         sys.exit(1)
-if args[:1] == ["run"] and os.environ.get(f"TEST_{runtime}_RUN_FAIL") == "1":
+elif args[:1] == ["images"] and "--format" in args:
+    for tag in os.environ.get("TEST_IMAGE_TAGS", "").splitlines():
+        if tag:
+            print(tag)
+elif args[:1] == ["run"] and os.environ.get(f"TEST_{runtime}_RUN_FAIL") == "1":
     sys.exit(1)
 sys.exit(0)

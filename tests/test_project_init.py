@@ -47,6 +47,7 @@ class ProjectInitTests(unittest.TestCase):
                 if kind in ("directory", "directory-link"):
                     target.mkdir(mode=0o750)
                     (target / "session").write_text("preserved")
+                    target.chmod(0o750)
                 elif kind in ("file", "file-link"):
                     target.write_text("preserved")
                 if kind.endswith("link"):

@@ -10,12 +10,17 @@ within() {
 	[ "$1" = "$2" ] || [[ "$1" == "$2/"* ]]
 }
 
+# Resolve into the named variable without trimming path contents.
 resolve() {
-	if ! IFS= read -r -d '' "$1" < <(realpath -ze -- "$2") ||
+	local TEMP="${TMPDIR:-/tmp}/.opencode-sandbox.resolve.$$"
+	if ! realpath -ze -- "$2" >"$TEMP" ||
+		! IFS= read -r -d '' "$1" <"$TEMP" ||
 		[ ! -r "${!1}" ] || [ ! -x "${!1}" ]; then
+		rm -f -- "$TEMP"
 		printf 'Error: cannot resolve or access path: %s\n' "$2" >&2
 		exit 1
 	fi
+	rm -f -- "$TEMP"
 }
 
 resolve PROJECT .

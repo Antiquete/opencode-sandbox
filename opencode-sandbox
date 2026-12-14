@@ -53,11 +53,15 @@ has_runsc() {
 
 # Resolve into the named variable without trimming path contents.
 resolve() {
-	if ! IFS= read -r -d '' "$1" < <(realpath -ze -- "$2") ||
+	local TEMP="${TMPDIR:-/tmp}/.opencode-sandbox.resolve.$$"
+	if ! realpath -ze -- "$2" >"$TEMP" ||
+		! IFS= read -r -d '' "$1" <"$TEMP" ||
 		[ ! -r "${!1}" ] || [ ! -x "${!1}" ]; then
+		rm -f -- "$TEMP"
 		printf 'Error: cannot resolve or access path: %s\n' "$2" >&2
 		exit 1
 	fi
+	rm -f -- "$TEMP"
 }
 
 # Encode the complete source field for the runtimes' CSV mount parser.
@@ -98,6 +102,17 @@ latest_v2_image() {
 		tr -d '"' |
 		sort -t. -k1,1n -k2,2n -k3,3n |
 		tail -n 1)
+	[[ -n $VERSION ]] || return 1
+	printf 'ghcr.io/anomalyco/opencode:%s\n' "$VERSION"
+}
+
+# Find the newest cached v2 image.
+newest_cached_v2_image() {
+	local VERSION
+	VERSION=$("$CONTAINERIZER" images --format '{{.Tag}}' ghcr.io/anomalyco/opencode 2>/dev/null |
+		grep -E '^2\.[0-9]+\.[0-9]+$' |
+		sort -t. -k1,1n -k2,2n -k3,3n |
+		tail -n 1) || true
 	[[ -n $VERSION ]] || return 1
 	printf 'ghcr.io/anomalyco/opencode:%s\n' "$VERSION"
 }
@@ -197,19 +212,6 @@ while [ "$#" -gt 0 ]; do
 		;;
 	esac
 done
-# --------------------------------------------------------------------------
-
-# --------------------------------------------------------------------------
-# ------------------------ OpenCode Image Selection ------------------------
-# --------------------------------------------------------------------------
-# Opt into v2 by resolving its newest published version tag.
-if [[ $V2 == 1 ]]; then
-	if RESOLVED_IMAGE=$(latest_v2_image); then
-		IMAGE=$RESOLVED_IMAGE
-	else
-		echo "Warning: cannot find the newest v2 image; using $IMAGE." >&2
-	fi
-fi
 # --------------------------------------------------------------------------
 
 # --------------------------------------------------------------------------
@@ -321,6 +323,25 @@ if [[ $GUARD == 1 ]]; then
 		exit 1
 	fi
 	resolve GUARD_BIN "$GUARD_BIN"
+fi
+# --------------------------------------------------------------------------
+
+# --------------------------------------------------------------------------
+# ------------------------ OpenCode Image Selection ------------------------
+# --------------------------------------------------------------------------
+# Resolve the newest v2 version tag; with --no-pull, the newest cached tag.
+if [[ $V2 == 1 ]]; then
+	if [[ $PULL == never ]]; then
+		if RESOLVED_IMAGE=$(newest_cached_v2_image); then
+			IMAGE=$RESOLVED_IMAGE
+		else
+			echo "Warning: cannot find a cached v2 image; using $IMAGE." >&2
+		fi
+	elif RESOLVED_IMAGE=$(latest_v2_image); then
+		IMAGE=$RESOLVED_IMAGE
+	else
+		echo "Warning: cannot find the newest v2 image; using $IMAGE." >&2
+	fi
 fi
 # --------------------------------------------------------------------------
 
