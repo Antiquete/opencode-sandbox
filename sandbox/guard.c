@@ -912,26 +912,6 @@ static void log_blocked(const struct seccomp_notif *req, int error) {
     dprintf(block_log, "%s: Blocked:%s %s %s\n", stamp, path, call, strerror(error));
 }
 
-/* Keep the current log plus five numbered runs. */
-#define LOG_BACKUPS 5
-static void log_name(const char *path, int index, char out[PATH_MAX]) {
-    size_t len = strlen(path);
-    if (len > 4 && !strcmp(path + len - 4, ".log"))
-        snprintf(out, PATH_MAX, "%.*s.%d.log", (int)(len - 4), path, index);
-    else
-        snprintf(out, PATH_MAX, "%s.%d", path, index);
-}
-static void rotate_log(const char *path) {
-    char from[PATH_MAX], to[PATH_MAX];
-    for (int i = LOG_BACKUPS - 1; i >= 1; i--) {
-        log_name(path, i - 1, from);
-        log_name(path, i, to);
-        rename(from, to);
-    }
-    log_name(path, 0, to);
-    rename(path, to);
-}
-
 int main(int argc, char **argv) {
     const char *sandbox = getenv("OPENCODE_SANDBOX");
     if (strcmp(argv[0], "/opt/opencode-sandbox/guard") ||
@@ -957,7 +937,6 @@ int main(int argc, char **argv) {
     start_seconds = time(NULL);
     const char *log_path = getenv("OPENCODE_GUARD_LOG");
     if (log_path && *log_path) {
-        rotate_log(log_path);
         block_log = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (block_log < 0) {
             perror("guard: open block log");

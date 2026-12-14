@@ -206,7 +206,7 @@ finally:
 ''', env_extra={'REA_TEST_OWNER': 'guarded-session'})
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_block_log_records_denials_and_rotates(self):
+    def test_block_log_records_denials(self):
         log = self.base / "guard-blocked.log"
         code = '''import os
 try:
@@ -219,10 +219,8 @@ else:
         for _ in range(2):
             result = self.guarded(code, env_extra={"OPENCODE_GUARD_LOG": str(log)})
             self.assertEqual(result.returncode, 0, result.stderr)
-        current = log.read_text()
-        rotated = (self.base / "guard-blocked.0.log").read_text()
-        self.assertIn("Blocked:/proc/1/environ", current)
-        self.assertIn("Blocked:/proc/1/environ", rotated)
+        self.assertEqual(log.read_text().count("Blocked:/proc/1/environ"), 2)
+        self.assertFalse((self.base / "guard-blocked.0.log").exists())
 
     def test_file_policy_when_direct_memory_reads_are_denied(self):
         def deny_memory_reads():
