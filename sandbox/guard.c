@@ -58,6 +58,23 @@ static unsigned long long start_ticks;
 static time_t start_seconds;
 static int offline;
 
+/* Fixed synthetic replies; the notification handler copies these out. */
+static struct utsname fixed_uname = {.sysname = "Linux",
+                                     .nodename = "opencode",
+                                     .release = "6.1.0-sandbox",
+                                     .version = "#1 SMP",
+                                     .machine = MACHINE,
+                                     .domainname = "(none)"};
+/* Memory fields are filled from the budget once it is known. */
+static struct sysinfo fixed_sysinfo;
+/* Reporting real capacity, usage, fsid or inode counts would fingerprint
+ * the host, so statfs answers with a fixed virtual volume. */
+static struct statfs fixed_volume = {.f_type = TMPFS_MAGIC, .f_bsize = 4096,
+                                     .f_blocks = 1048576, .f_bfree = 524288,
+                                     .f_bavail = 524288, .f_files = 1048576,
+                                     .f_ffree = 524288, .f_namelen = 255,
+                                     .f_frsize = 4096};
+
 static int proc_number(pid_t pid, const char *field, int base) {
     char name[80], line[256];
     snprintf(name, sizeof(name), "/proc/%d/status", pid);
@@ -933,6 +950,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     parse_offline();
+    fixed_sysinfo.totalram = fixed_sysinfo.freeram = memory_bytes;
+    fixed_sysinfo.procs = 1;
+    fixed_sysinfo.mem_unit = 1;
     start_ticks = clock_ticks();
     start_seconds = time(NULL);
     const char *log_path = getenv("OPENCODE_GUARD_LOG");
@@ -1082,21 +1102,13 @@ int main(int argc, char **argv) {
             else
                 resp->val = result;
         } else if (req->data.nr == (uint32_t)__NR_uname) {
-            struct utsname info = {.sysname = "Linux",
-                                   .nodename = "opencode",
-                                   .release = "6.1.0-sandbox",
-                                   .version = "#1 SMP",
-                                   .machine = MACHINE,
-                                   .domainname = "(none)"};
-            resp->error = -target_memory(req->pid, req->data.args[0], &info, sizeof(info), 1);
+            resp->error = -target_memory(req->pid, req->data.args[0],
+                                         &fixed_uname, sizeof(fixed_uname), 1);
         } else if (req->data.nr == (uint32_t)__NR_sysinfo) {
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
-            struct sysinfo info = {.uptime = now.tv_sec - boot_time.tv_sec,
-                                   .totalram = memory_bytes,
-                                   .freeram = memory_bytes,
-                                   .procs = 1,
-                                   .mem_unit = 1};
+            struct sysinfo info = fixed_sysinfo;
+            info.uptime = now.tv_sec - boot_time.tv_sec;
             resp->error = -target_memory(req->pid, req->data.args[0], &info, sizeof(info), 1);
         } else if (req->data.nr == (uint32_t)__NR_sched_getaffinity) {
             /* The ABI returns the kernel mask size, not the supplied size. */
@@ -1130,16 +1142,10 @@ int main(int argc, char **argv) {
                                                       header.msg_namelen);
         } else if (req->data.nr == (uint32_t)__NR_statfs ||
                    req->data.nr == (uint32_t)__NR_fstatfs) {
-            /* Never query backing storage: capacity, usage, fsid and inode
-             * counts fingerprint the host. Report a fixed virtual volume. */
-            struct statfs info = {.f_type = TMPFS_MAGIC, .f_bsize = 4096,
-                                  .f_blocks = 1048576, .f_bfree = 524288,
-                                  .f_bavail = 524288, .f_files = 1048576,
-                                  .f_ffree = 524288, .f_namelen = 255,
-                                  .f_frsize = 4096};
             int error = validate_filesystem(req);
-            resp->error = error ? -error : -target_memory(req->pid, req->data.args[1],
-                                                          &info, sizeof(info), 1);
+            resp->error = error ? -error
+                                : -target_memory(req->pid, req->data.args[1],
+                                                 &fixed_volume, sizeof(fixed_volume), 1);
         } else {
             resp->error = -emulate_open(req, listener);
             if (!resp->error)
