@@ -27,6 +27,9 @@ class LauncherTestCase(unittest.TestCase):
         binaries.mkdir()
         for runtime in ("docker", "podman"):
             make_fake_runtime(binaries, runtime)
+        curl = binaries / "curl"
+        curl.write_text("#!/bin/sh\nexit 1\n")
+        curl.chmod(0o755)
         self.log = self.base / "runtime.log"
         self.env = dict(os.environ, HOME=str(self.home),
                         PATH=str(binaries) + os.pathsep + os.environ.get("PATH", ""),

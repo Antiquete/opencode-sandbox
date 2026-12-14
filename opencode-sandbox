@@ -125,7 +125,7 @@ newest_cached_v2_image() {
 # Defaults
 # v2 is published only under version tags; latest still points at v1.
 IMAGE="ghcr.io/anomalyco/opencode:latest"
-V2=0
+V2=1
 PULL=always
 
 CONTAINERIZER=auto
@@ -150,8 +150,8 @@ while [ "$#" -gt 0 ]; do
 		PULL=never
 		shift
 		;;
-	-v2 | --v2)
-		V2=1
+	-v1 | --v1)
+		V2=0
 		shift
 		;;
 	--edit-config)

@@ -79,7 +79,8 @@ opencode-sandbox --opencode-model=some-model
 
 | Option | Effect |
 | --- | --- |
-| `-v2` | Use the newest published v2 image<br>Default: `latest` tag (v1)<br>↳ Falls back to `latest` if the registry cannot be reached<br>↳ With `--no-pull`: newest cached v2 image instead |
+| `-v1` | Use the `latest` tag (v1) |
+| (default) | Use the newest published v2 image<br>↳ Falls back to `latest` if the registry cannot be reached<br>↳ With `--no-pull`: newest cached v2 image instead |
 | `--edit-config` | Allow writes to shared host config<br>Default: Read-only |
 | `--local-login` | Keep logins per project instead of sharing them<br>Default: Shared |
 | `--no-pull` | Use the cached image<br>Default: Pull always |

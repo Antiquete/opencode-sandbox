@@ -135,6 +135,40 @@ class RoutingTests(LauncherTestCase):
         self.assertEqual(args[args.index("--pull") + 1], "never")
         self.assertEqual(args[args.index("--network") + 1], "none")
 
+    def test_v2_is_the_default(self):
+        curl = self.base / "bin/curl"
+        curl.write_text('''#!/bin/sh
+case "$*" in
+*tags/list*) printf '%s\\n' '{"tags":["2.9.9","2.10.0","2.3.2","latest"]}' ;;
+*token*) printf '%s\\n' '{"token":"test-token"}' ;;
+*) exit 1 ;;
+esac
+''')
+        curl.chmod(0o755)
+        result, runs = self.launch("--runtime=docker", "--no-guard")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = runs[0]
+        image = args.index("ghcr.io/anomalyco/opencode:2.10.0")
+        self.assertEqual(args[image + 1:], [])
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_v1_option_uses_latest_tag(self):
+        curl = self.base / "bin/curl"
+        curl.write_text('''#!/bin/sh
+case "$*" in
+*tags/list*) printf '%s\\n' '{"tags":["2.9.9","2.10.0","2.3.2","latest"]}' ;;
+*token*) printf '%s\\n' '{"token":"test-token"}' ;;
+*) exit 1 ;;
+esac
+''')
+        curl.chmod(0o755)
+        result, runs = self.launch("--runtime=docker", "--no-guard", "-v1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = runs[0]
+        image = args.index("ghcr.io/anomalyco/opencode:latest")
+        self.assertEqual(args[image + 1:], [])
+        self.assertNotIn("Warning", result.stderr)
+
     def test_newest_v2_image_is_resolved(self):
         curl = self.base / "bin/curl"
         curl.write_text('''#!/bin/sh
@@ -145,7 +179,7 @@ case "$*" in
 esac
 ''')
         curl.chmod(0o755)
-        result, runs = self.launch("--runtime=docker", "--no-guard", "-v2")
+        result, runs = self.launch("--runtime=docker", "--no-guard")
         self.assertEqual(result.returncode, 0, result.stderr)
         args = runs[0]
         image = args.index("ghcr.io/anomalyco/opencode:2.10.0")
@@ -155,7 +189,7 @@ esac
         curl = self.base / "bin/curl"
         curl.write_text("#!/bin/sh\nexit 1\n")
         curl.chmod(0o755)
-        result, runs = self.launch("--runtime=docker", "--no-guard", "-v2")
+        result, runs = self.launch("--runtime=docker", "--no-guard")
         self.assertEqual(result.returncode, 0, result.stderr)
         image = runs[0].index("ghcr.io/anomalyco/opencode:latest")
         self.assertEqual(runs[0][image + 1:], [])
@@ -167,7 +201,7 @@ esac
         curl.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
         curl.chmod(0o755)
         result, runs = self.launch(
-            "--runtime=docker", "--no-guard", "-v2", "--no-pull",
+            "--runtime=docker", "--no-guard", "--no-pull",
             TEST_IMAGE_TAGS="2.9.9\n2.10.0\nlatest\n<none>")
         self.assertEqual(result.returncode, 0, result.stderr)
         args = runs[0]
@@ -183,7 +217,7 @@ esac
         curl.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
         curl.chmod(0o755)
         result, runs = self.launch(
-            "--runtime=docker", "--no-guard", "-v2", "--no-pull",
+            "--runtime=docker", "--no-guard", "--no-pull",
             TEST_IMAGE_TAGS="latest\n<none>")
         self.assertEqual(result.returncode, 0, result.stderr)
         image = runs[0].index("ghcr.io/anomalyco/opencode:latest")
