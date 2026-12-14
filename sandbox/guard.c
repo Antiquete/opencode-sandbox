@@ -428,30 +428,6 @@ static int own_proc(const char *path, pid_t tid) {
     return !strncmp(path, root, n) && (!path[n] || path[n] == '/');
 }
 
-static int check_open(int fd, pid_t tid) {
-    struct stat file;
-    struct statfs fs;
-    if (fstat(fd, &file) || S_ISFIFO(file.st_mode) || fstatfs(fd, &fs))
-        return 0;
-    if (fs.f_type == PROC_SUPER_MAGIC) {
-        char path[4096];
-        /* Own process directory listings contain namespace-local PIDs and
-         * filenames only. Content opens remain independently checked. */
-        if (!fd_path(fd, path))
-            return 0;
-        int pid = 0, offset = 0;
-        if (S_ISDIR(file.st_mode))
-            return !strcmp(path, "/proc") || own_proc(path, tid) ||
-                (sscanf(path, "/proc/%d%n", &pid, &offset) == 1 &&
-                 !path[offset] && guarded_process(pid));
-        return sscanf(path, "/proc/%d/%n", &pid, &offset) == 1 && offset &&
-               (!strcmp(path + offset, "cmdline") ||
-                !strcmp(path + offset, "environ")) && guarded_process(pid);
-    }
-    return fs.f_type != SYSFS_MAGIC &&
-           fs.f_type != CGROUP_SUPER_MAGIC && fs.f_type != CGROUP2_SUPER_MAGIC;
-}
-
 /* Synthetic content is immutable, including through mmap and inherited fds. */
 static int content_fd(const char *text) {
     int fd = syscall(SYS_memfd_create, "sandbox-info", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -473,8 +449,11 @@ static int same_file(int fd, const char *name) {
            a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
-/* Match the resolved object, not the spelling supplied by an untrusted task. */
-static int synthetic_file(int opened, uint64_t flags) {
+/* Decide once what an open yields: sealed synthetic content where fixed
+ * replies exist, otherwise the real file when acceptable. Match the resolved
+ * object, not the spelling supplied by an untrusted task. Return the fd to
+ * inject, or -1 with errno set. */
+static int decide_open(int opened, uint64_t flags, pid_t tid) {
     char path[4096];
     struct statfs fs;
     if (!fd_path(opened, path) || fstatfs(opened, &fs)) {
@@ -640,8 +619,32 @@ static int synthetic_file(int opened, uint64_t flags) {
         text = "nameserver 1.1.1.1\n";
     else if (same_file(opened, "/etc/machine-id") || same_file(opened, "/var/lib/dbus/machine-id"))
         text = "00000000000000000000000000000000\n";
-    if (!text)
+    if (!text) {
+        struct stat file;
+        int ok;
+        if (fstat(opened, &file) || S_ISFIFO(file.st_mode))
+            ok = 0;
+        else if (fs.f_type == PROC_SUPER_MAGIC) {
+            /* Own process directory listings contain namespace-local PIDs
+             * and filenames only. */
+            if (S_ISDIR(file.st_mode))
+                ok = !strcmp(path, "/proc") || own_proc(path, tid) ||
+                     (sscanf(path, "/proc/%d%n", &pid, &offset) == 1 &&
+                      !path[offset] && guarded_process(pid));
+            else
+                ok = sscanf(path, "/proc/%d/%n", &pid, &offset) == 1 && offset &&
+                     (!strcmp(path + offset, "cmdline") ||
+                      !strcmp(path + offset, "environ")) && guarded_process(pid);
+        } else
+            ok = fs.f_type != SYSFS_MAGIC && fs.f_type != CGROUP_SUPER_MAGIC &&
+                 fs.f_type != CGROUP2_SUPER_MAGIC;
+        if (!ok) {
+            close(opened);
+            errno = EACCES;
+            return -1;
+        }
         return opened;
+    }
     close(opened);
     if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_TRUNC | O_CREAT))) {
         free(dynamic);
@@ -859,11 +862,11 @@ static int emulate_open(const struct seccomp_notif *req, int listener) {
         close(base);
     if (opened < 0)
         return err;
-    opened = synthetic_file(opened, how.flags | (truncate ? O_TRUNC : 0));
+    opened = decide_open(opened, how.flags | (truncate ? O_TRUNC : 0), req->pid);
     if (opened < 0)
         return errno;
     err = EACCES;
-    if (!valid(listener, req->id) || !check_open(opened, req->pid))
+    if (!valid(listener, req->id))
         goto done;
     if (truncate && (how.flags & O_ACCMODE) != O_RDONLY) {
         /* O_TRUNC is ignored for FIFOs and terminal devices, and device
