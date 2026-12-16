@@ -127,7 +127,7 @@ opencode-sandbox --opencode-model=some-model
 
 ## DEFAULT SETTINGS
 
-- Image: `ghcr.io/anomalyco/opencode:latest`
+- Image: Newest published v2 tag, falling back to `latest`
 - Project: Current directory, read/write
 - Session data: `.opencode-sandbox/`, mounted at `/root/.local/share/opencode`
 - Config: `$HOME/.config/opencode`, read-only unless `--edit-config` is given
