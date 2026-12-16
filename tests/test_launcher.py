@@ -115,6 +115,19 @@ class RoutingTests(LauncherTestCase):
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
         return result, [call for call in calls if call[:1] == ["run"]]
 
+    def test_project_overlapping_shared_config_is_rejected(self):
+        config = self.home / ".config/opencode"
+        for project in (config, config.parent):
+            with self.subTest(project=project):
+                result = subprocess.run(
+                    ["bash", str(ROOT / "opencode-sandbox"), "--runtime=docker", "--no-guard"],
+                    cwd=project, env=self.env, input="n\n", text=True,
+                    capture_output=True, timeout=5,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("shared config", result.stdout)
+                self.assertNotIn("Continue?", result.stdout)
+
     def test_namespaces_preserve_argument_boundaries(self):
         result, runs = self.launch(
             "--runtime=docker", "--no-guard", "--no-pull", "--no-network",

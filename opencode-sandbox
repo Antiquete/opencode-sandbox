@@ -259,6 +259,14 @@ if within "$HOME_DIR" "$PROJECT"; then
 	echo "to the sandbox. Run it inside a more specific project directory."
 	exit 1
 fi
+# Block shared config inside the writable project
+if within "$CONFIG_DIR" "$PROJECT"; then
+	echo "Error: refusing to run OpenCode here:"
+	echo "  $PROJECT"
+	echo "It includes your shared config ($CONFIG_DIR), which would be writable"
+	echo "through the project mount. Run it inside a more specific project directory."
+	exit 1
+fi
 
 # State Directory
 STATE_DIR="$PROJECT/.opencode-sandbox"
