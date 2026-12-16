@@ -238,10 +238,13 @@ static struct utsname sandbox_uname = {.sysname = "Linux",
 
 // -- Uptime --
 static struct timespec sandbox_start;
+static struct timespec sandbox_start_realtime;
 static char uptime_text[128];
 
 static int setup_uptime(void) {
-    return clock_gettime(CLOCK_MONOTONIC, &sandbox_start);
+    if (clock_gettime(CLOCK_MONOTONIC, &sandbox_start))
+        return -1;
+    return clock_gettime(CLOCK_REALTIME, &sandbox_start_realtime);
 }
 
 static uint64_t sandbox_uptime_ns(void) {
@@ -252,6 +255,55 @@ static uint64_t sandbox_uptime_ns(void) {
     int64_t nanoseconds = (int64_t)now.tv_nsec - (int64_t)sandbox_start.tv_nsec;
     int64_t total = seconds * 1000000000LL + nanoseconds;
     return total > 0 ? (uint64_t)total : 0;
+}
+
+static const char *uptime_file_text(void) {
+    unsigned long long centiseconds = sandbox_uptime_ns() / 10000000ULL;
+    unsigned long long count = (unsigned long long)CPU_COUNT(&allowed_cpus);
+    if (!count) count = 1;
+    unsigned long long idle = centiseconds * count;
+    snprintf(uptime_text, sizeof(uptime_text), "%llu.%02llu %llu.%02llu\n",
+             centiseconds / 100, centiseconds % 100, idle / 100, idle % 100);
+    return uptime_text;
+}
+
+// -- /proc/stat --
+static char *stat_text;
+static size_t stat_text_size;
+
+static const char *stat_file_text(void) {
+    unsigned long long ticks = sandbox_uptime_ns() / 10000000ULL;
+    int count = CPU_COUNT(&allowed_cpus);
+    if (count < 1) count = 1;
+    size_t size = (size_t)(count + 2) * 128 + 512;
+    if (size > stat_text_size) {
+        char *next = realloc(stat_text, size);
+        if (!next)
+            return NULL;
+        stat_text = next;
+        stat_text_size = size;
+    }
+    size_t used = 0;
+    unsigned long long total_idle = ticks * (unsigned long long)count;
+    int n = snprintf(stat_text, size, "cpu  0 0 0 %llu 0 0 0 0 0 0\n", total_idle);
+    if (n < 0 || (size_t)n >= size - used) return NULL;
+    used += (size_t)n;
+    for (int i = 0; i < count; i++) {
+        n = snprintf(stat_text + used, size - used,
+                     "cpu%d 0 0 0 %llu 0 0 0 0 0 0\n", i, ticks);
+        if (n < 0 || (size_t)n >= size - used) return NULL;
+        used += (size_t)n;
+    }
+    n = snprintf(stat_text + used, size - used,
+                 "intr 0\n"
+                 "ctxt 0\n"
+                 "btime %lld\n"
+                 "processes 0\n"
+                 "procs_running 1\n"
+                 "procs_blocked 0\n"
+                 "softirq 0 0 0 0 0 0 0 0 0 0 0\n",
+                 (long long)sandbox_start_realtime.tv_sec);
+    return n < 0 || (size_t)n >= size - used ? NULL : stat_text;
 }
 
 // -- /etc/resolv.conf --
@@ -286,15 +338,10 @@ static int sealed_memfd(const char *text) {
 }
 
 static const char *fake_file_text(const char *path, const struct stat *file) {
-    if (!strcmp(path, "/proc/uptime")) {
-        unsigned long long centiseconds = sandbox_uptime_ns() / 10000000ULL;
-        unsigned long long count = (unsigned long long)CPU_COUNT(&allowed_cpus);
-        if (!count) count = 1;
-        unsigned long long idle = centiseconds * count;
-        snprintf(uptime_text, sizeof(uptime_text), "%llu.%02llu %llu.%02llu\n",
-                 centiseconds / 100, centiseconds % 100, idle / 100, idle % 100);
-        return uptime_text;
-    }
+    if (!strcmp(path, "/proc/uptime"))
+        return uptime_file_text();
+    if (!strcmp(path, "/proc/stat"))
+        return stat_file_text();
     if (!strcmp(path, "/proc/cpuinfo"))
         return cpuinfo_text;
     if ((resolv_known && file->st_dev == resolv_device &&
@@ -426,7 +473,7 @@ static const char *const guarded_proc_files[] = {
 };
 
 static const char *const readable_proc_files[] = {
-    "/proc/meminfo", "/proc/stat",
+    "/proc/meminfo",
 };
 
 static const unsigned long blocked_fs_types[] = {

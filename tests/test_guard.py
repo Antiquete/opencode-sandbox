@@ -122,6 +122,31 @@ assert abs(idle - proc_uptime * count) <= count * 2, (idle, proc_uptime, count)
 ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_stat_is_synthetic(self):
+        result = self.guarded('''import os, time
+lines = open('/proc/stat').read().splitlines()
+count = len(os.sched_getaffinity(0))
+cpu = [line for line in lines if line.startswith('cpu')]
+assert len(cpu) == count + 1, cpu
+for i in range(count):
+    assert cpu[i + 1].split()[0] == 'cpu%d' % i, cpu[i + 1]
+for line in cpu:
+    assert len(line.split()) == 11, line
+agg = list(map(int, cpu[0].split()[1:]))
+assert agg[:3] == [0, 0, 0], agg
+assert agg[3] == sum(int(line.split()[4]) for line in cpu[1:]), agg
+fields = {line.split()[0]: line.split()[1:] for line in lines if not line.startswith('cpu')}
+assert fields['intr'] == ['0'], fields
+assert fields['ctxt'] == ['0'], fields
+assert fields['processes'] == ['0'], fields
+assert fields['procs_running'] == ['1'], fields
+assert fields['procs_blocked'] == ['0'], fields
+assert fields['softirq'] == ['0'] * 11, fields
+uptime = float(open('/proc/uptime').read().split()[0])
+assert abs(int(fields['btime'][0]) - (time.time() - uptime)) <= 2, fields['btime']
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_process_records_are_readable_for_guarded_tree(self):
         result = self.guarded('''import os, subprocess, sys
 for path in ('/proc/self/stat', '/proc/%d/stat' % os.getpid(),
