@@ -12,7 +12,11 @@ within() {
 
 # Resolve into the named variable without trimming path contents.
 resolve() {
-	local TEMP="${TMPDIR:-/tmp}/.opencode-sandbox.resolve.$$"
+	local TEMP
+	TEMP=$(mktemp "${TMPDIR:-/tmp}/.opencode-sandbox.resolve.XXXXXXXX") || {
+		printf 'Error: cannot resolve or access path: %s\n' "$2" >&2
+		exit 1
+	}
 	if ! realpath -ze -- "$2" >"$TEMP" ||
 		! IFS= read -r -d '' "$1" <"$TEMP" ||
 		[ ! -r "${!1}" ] || [ ! -x "${!1}" ]; then
