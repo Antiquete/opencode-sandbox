@@ -176,7 +176,7 @@ src_install() {
     dobin opencode-sandbox opencode-project-init
     exeinto /usr/lib/opencode-sandbox
     newexe build/opencode-guard guard
-    insinto /usr/lib/opencode-sandbox/skills
+    insinto /usr/lib/opencode-sandbox/skills/sandbox
     doins sandbox/skills/sandbox/SKILL.md
     dodoc LICENSE
 }

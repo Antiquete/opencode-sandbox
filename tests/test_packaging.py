@@ -119,11 +119,17 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual({field for field in mtree.split()
                           if field.startswith(("uid=", "gid="))}, {"uid=0", "gid=0"})
 
+    def test_aur_packages_install_skill(self):
+        for path in ("packaging/aur-bin/PKGBUILD", "packaging/aur-git/PKGBUILD"):
+            with self.subTest(path=path):
+                self.assertIn("sandbox/skills/sandbox/SKILL.md", (ROOT / path).read_text())
+
     def test_gentoo(self):
         dist = self.build("build_tarball\nbuild_gentoo")
         ebuild = dist / "opencode-sandbox-0.0.0.ebuild"
         subprocess.run(["bash", "-n", str(ebuild)], check=True)
         self.assertIn("newexe build/opencode-guard guard", ebuild.read_text())
+        self.assertIn("insinto /usr/lib/opencode-sandbox/skills/sandbox", ebuild.read_text())
         self.assertIn("doins sandbox/skills/sandbox/SKILL.md", ebuild.read_text())
         self.assertIn("dodoc LICENSE", ebuild.read_text())
         self.assertIn("|| ( virtual/docker app-containers/podman )", ebuild.read_text())
