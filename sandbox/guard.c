@@ -16,12 +16,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -234,6 +236,24 @@ static struct utsname sandbox_uname = {.sysname = "Linux",
                                        .machine = MACHINE,
                                        .domainname = "(none)"};
 
+// -- Uptime --
+static struct timespec sandbox_start;
+static char uptime_text[128];
+
+static int setup_uptime(void) {
+    return clock_gettime(CLOCK_MONOTONIC, &sandbox_start);
+}
+
+static uint64_t sandbox_uptime_ns(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now))
+        return 0;
+    int64_t seconds = (int64_t)now.tv_sec - (int64_t)sandbox_start.tv_sec;
+    int64_t nanoseconds = (int64_t)now.tv_nsec - (int64_t)sandbox_start.tv_nsec;
+    int64_t total = seconds * 1000000000LL + nanoseconds;
+    return total > 0 ? (uint64_t)total : 0;
+}
+
 // -- /etc/resolv.conf --
 static const char *resolv_conf_text = "nameserver 1.1.1.1\n";
 static dev_t resolv_device;
@@ -266,6 +286,15 @@ static int sealed_memfd(const char *text) {
 }
 
 static const char *fake_file_text(const char *path, const struct stat *file) {
+    if (!strcmp(path, "/proc/uptime")) {
+        unsigned long long centiseconds = sandbox_uptime_ns() / 10000000ULL;
+        unsigned long long count = (unsigned long long)CPU_COUNT(&allowed_cpus);
+        if (!count) count = 1;
+        unsigned long long idle = centiseconds * count;
+        snprintf(uptime_text, sizeof(uptime_text), "%llu.%02llu %llu.%02llu\n",
+                 centiseconds / 100, centiseconds % 100, idle / 100, idle % 100);
+        return uptime_text;
+    }
     if (!strcmp(path, "/proc/cpuinfo"))
         return cpuinfo_text;
     if ((resolv_known && file->st_dev == resolv_device &&
@@ -336,6 +365,9 @@ static const int brokered_syscalls[] = {
     __NR_creat,
 #endif
     __NR_openat2,
+#ifdef __NR_sysinfo
+    __NR_sysinfo,
+#endif
     __NR_uname,
 };
 
@@ -394,7 +426,7 @@ static const char *const guarded_proc_files[] = {
 };
 
 static const char *const readable_proc_files[] = {
-    "/proc/meminfo", "/proc/stat", "/proc/uptime",
+    "/proc/meminfo", "/proc/stat",
 };
 
 static const unsigned long blocked_fs_types[] = {
@@ -717,6 +749,21 @@ static int handle_uname(const struct seccomp_notif *req,
     return 0;
 }
 
+#ifdef __NR_sysinfo
+static int handle_sysinfo(const struct seccomp_notif *req,
+                          struct seccomp_notif_resp *resp, int listener) {
+    (void)listener;
+    struct sysinfo info;
+    if (sysinfo(&info)) {
+        resp->error = -errno;
+        return 0;
+    }
+    info.uptime = (long)(sandbox_uptime_ns() / 1000000000ULL);
+    resp->error = -write_target_memory(req->pid, req->data.args[0], &info, sizeof(info));
+    return 0;
+}
+#endif
+
 static int handle_sched_getaffinity(const struct seccomp_notif *req,
                                     struct seccomp_notif_resp *resp, int listener) {
     (void)listener;
@@ -756,6 +803,9 @@ static const struct syscall_handler syscall_handlers[] = {
 #endif
     {__NR_readlinkat, handle_readlink},
     {__NR_uname, handle_uname},
+#ifdef __NR_sysinfo
+    {__NR_sysinfo, handle_sysinfo},
+#endif
     {__NR_sched_getaffinity, handle_sched_getaffinity},
 #ifdef __NR_open
     {__NR_open, handle_open},
@@ -911,6 +961,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     setup_resolv_conf();
+    if (setup_uptime()) {
+        perror("guard: uptime");
+        return 1;
+    }
     struct seccomp_notif_sizes sizes;
     if (syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &sizes)) {
         perror("guard: seccomp notifications required");

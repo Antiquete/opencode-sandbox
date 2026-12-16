@@ -106,6 +106,22 @@ for path in sys.argv[1:]:
 ''', *paths)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_uptime_and_sysinfo_are_synthetic(self):
+        result = self.guarded('''import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+buf = ctypes.create_string_buffer(128)
+assert libc.sysinfo(buf) == 0
+sys_uptime = ctypes.c_long.from_buffer(buf).value
+fields = open('/proc/uptime').read().split()
+assert len(fields) == 2, fields
+proc_uptime = float(fields[0])
+idle = float(fields[1])
+assert abs(sys_uptime - proc_uptime) <= 2, (sys_uptime, proc_uptime)
+count = len(os.sched_getaffinity(0))
+assert abs(idle - proc_uptime * count) <= count * 2, (idle, proc_uptime, count)
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_process_records_are_readable_for_guarded_tree(self):
         result = self.guarded('''import os, subprocess, sys
 for path in ('/proc/self/stat', '/proc/%d/stat' % os.getpid(),

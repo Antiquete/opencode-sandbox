@@ -169,7 +169,7 @@ basic file information checks.
 | `/proc/self/mountinfo`<br>Mount layout | Denied (guard) | Denied (guard) | Synthetic (runsc) |
 | `/proc/version`<br>Kernel build information | Denied (guard) | Denied (guard) | Synthetic (runsc) |
 | `/proc/sys/kernel/random/boot_id`<br>Host boot identifier | Denied (guard) | Denied (guard) | Synthetic (runsc) |
-| `/proc/uptime`<br>System uptime | Host** | Host** | Synthetic (runsc) |
+| `/proc/uptime`<br>System uptime | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |
 | `/proc/stat`<br>Boot time and CPU counters | Host** | Host** | Synthetic (runsc) |
 | `/proc/cpuinfo`<br>CPU model and features | Synthetic (guard) | Synthetic (guard) | Partial (runsc)\* |
 | `/proc/meminfo`<br>Memory budget and swap | Host** | Host** | Partial (runsc)\* |
