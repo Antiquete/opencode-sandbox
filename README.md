@@ -95,10 +95,10 @@ opencode-sandbox --opencode-model=some-model
 
 #### Notes
 
-- **Unrecognized arguments:** Ignored by default. Use `--opencode-` or `--container-` to set options
+- **Unrecognized arguments:** Rejected. Use `--opencode-` or `--container-` to set options
 
   ```sh
-  opencode-sandbox --model=provider/model          # Ignored
+  opencode-sandbox --model=provider/model          # Rejected
   opencode-sandbox --opencode-model=provider/model # Passed to OpenCode
   ```
 
