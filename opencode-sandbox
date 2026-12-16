@@ -141,8 +141,6 @@ OPENCODE_OPTS=()
 
 CONFIG_MODE="readonly"
 SHARED_LOGIN=1
-MEM_LIMIT=4g
-CPUS_LIMIT=2
 PIDS_LIMIT=1024
 DNS_OPTS=(--dns 1.1.1.1)
 DNS_SERVERS=(1.1.1.1)
@@ -208,8 +206,6 @@ while [ "$#" -gt 0 ]; do
 	--container-*=*)
 		CONTAINER_OPTS+=("--${1#--container-}")
 		case "$1" in
-		--container-memory=*) MEM_LIMIT="${1#*=}" ;;
-		--container-cpus=*) CPUS_LIMIT="${1#*=}" ;;
 		--container-pids-limit=*) PIDS_LIMIT="${1#*=}" ;;
 		--container-dns=*)
 			if [[ $DNS_CUSTOM == 0 ]]; then
@@ -455,7 +451,7 @@ fi
 if rootless "$CONTAINERIZER"; then
 	USER_OPTS=(--env HOME=/root)
 	if [[ $GVISOR == 1 ]]; then
-		echo "Warning: rootless gVisor may require --ignore-cgroups; requested memory, CPU, and PID limits are not enforced with that setting."
+		echo "Warning: rootless gVisor may require --ignore-cgroups; requested limits are not enforced with that setting."
 	fi
 else
 	# /root is mode 700 in the image, so a non-root uid needs a writable HOME
@@ -540,14 +536,6 @@ fi
 CONTAINER_OPTS+=("${USER_OPTS[@]}")
 CONTAINER_OPTS+=("${SEC_OPTS[@]}")
 CONTAINER_OPTS+=("${MOUNT_OPTS[@]}")
-RESOURCE_OPTS=()
-if [[ -n $MEM_LIMIT ]]; then
-	RESOURCE_OPTS+=(--memory "$MEM_LIMIT" --memory-swap "$MEM_LIMIT")
-fi
-if [[ -n $CPUS_LIMIT ]]; then
-	RESOURCE_OPTS+=(--cpus "$CPUS_LIMIT")
-	[[ $GUARD == 0 ]] || RESOURCE_OPTS+=(--env "OPENCODE_GUARD_CPUS=$CPUS_LIMIT")
-fi
 # --------------------------------------------------------------------------
 
 # --------------------------------------------------------------------------
@@ -589,7 +577,7 @@ status "${GRN}Project${RST}" "$PROJECT (read/write)"
 status "${YEL}State${RST}" "$STATE_DIR (read/write)"
 status Config "$CONFIG_DIR"
 echo
-status "${DIM}Limits (requested)" "${MEM_LIMIT:-unlimited} RAM | ${CPUS_LIMIT:-unlimited} CPUs | ${PIDS_LIMIT} processes${RST}"
+status "${DIM}Limits (requested)" "${PIDS_LIMIT} processes${RST}"
 echo
 printf "Continue? [y/N]: "
 if ! read -r CONFIRM; then
@@ -616,7 +604,6 @@ RUN_OPTS=(--rm)
 	--pull "$PULL" \
 	--hostname opencode \
 	"${DNS_OPTS[@]}" \
-	"${RESOURCE_OPTS[@]}" \
 	--pids-limit "$PIDS_LIMIT" \
 	--ulimit core=0 \
 	--ipc private \

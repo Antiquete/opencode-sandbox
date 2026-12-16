@@ -15,8 +15,7 @@ class LimitTests(LauncherTestCase):
 
     def launch(self, runtime, *options, guarded=True):
         self.log.write_text("")
-        env = dict(self.env, MEM_LIMIT="8g", CPUS_LIMIT="16",
-                   PIDS_LIMIT="9999", DNS_SERVER="9.9.9.9")
+        env = dict(self.env, PIDS_LIMIT="9999", DNS_SERVER="9.9.9.9")
         guard = ["--guard=" + str(ROOT / "build/opencode-guard")] if guarded else ["--no-guard"]
         result = subprocess.run(
             ["bash", str(ROOT / "opencode-sandbox"),
@@ -59,40 +58,42 @@ class LimitTests(LauncherTestCase):
         for runtime in ("docker", "podman"):
             with self.subTest(runtime=runtime):
                 result, args = self.launch(runtime)
-                for option, expected in (("--memory", "4g"), ("--memory-swap", "4g"),
-                                         ("--cpus", "2"), ("--pids-limit", "1024"),
-                                         ("--dns", "1.1.1.1")):
+                for option, expected in (("--pids-limit", "1024"), ("--dns", "1.1.1.1")):
                     self.assertEqual(self.values(args, option), [expected])
+                self.assertEqual(self.values(args, "--cpus"), [])
+                self.assertEqual(self.values(args, "--memory"), [])
+                self.assertEqual(self.values(args, "--memory-swap"), [])
                 guard_env = self.values(args, "--env")
-                self.assertIn("OPENCODE_GUARD_CPUS=2", guard_env)
-                self.assertIn("4g RAM | 2 CPUs | 1024 processes", result.stdout)
+                self.assertFalse(any(value.startswith("OPENCODE_GUARD_CPUS=") for value in guard_env))
+                self.assertIn("1024 processes", result.stdout)
 
-    def test_repeated_overrides_and_memory_swap_coupling(self):
+    def test_repeated_overrides_and_forwarded_container_options(self):
         for runtime in ("docker", "podman"):
             with self.subTest(runtime=runtime):
                 result, args = self.launch(runtime, "--container-memory=512m",
                     "--container-memory=1.5GB", "--container-cpus=0.5",
                     "--container-pids-limit=256", "--container-label=a",
                     "--container-label=b", "--container-dns=8.8.8.8", "--container-dns=9.9.9.9")
-                self.assertEqual(self.values(args, "--memory")[-1], "1.5GB")
-                self.assertEqual(self.values(args, "--memory-swap"), ["1.5GB"])
+                self.assertEqual(self.values(args, "--memory"), ["512m", "1.5GB"])
+                self.assertEqual(self.values(args, "--memory-swap"), [])
                 self.assertEqual(self.values(args, "--cpus")[-1], "0.5")
                 self.assertEqual(self.values(args, "--pids-limit")[-1], "256")
                 self.assertEqual(self.values(args, "--dns"), ["8.8.8.8", "9.9.9.9"])
                 self.assertEqual(self.values(args, "--label"), ["a", "b"])
-                self.assertIn("OPENCODE_GUARD_CPUS=0.5", self.values(args, "--env"))
-                self.assertIn("1.5GB RAM | 0.5 CPUs | 256 processes", result.stdout)
+                self.assertNotIn("OPENCODE_GUARD_CPUS=0.5", self.values(args, "--env"))
+                self.assertIn("256 processes", result.stdout)
 
-    def test_explicit_swap_and_guard_cpu_override_follow_defaults(self):
+    def test_explicit_memory_swap_and_guard_cpu_override(self):
         for runtime in ("docker", "podman"):
             with self.subTest(runtime=runtime):
                 _, args = self.launch(runtime, "--container-memory=512m",
                     "--container-memory-swap=1g", "--container-cpus=0.5",
                     "--container-env=OPENCODE_GUARD_CPUS=4")
-                self.assertEqual(self.values(args, "--memory-swap"), ["512m", "1g"])
+                self.assertEqual(self.values(args, "--memory"), ["512m"])
+                self.assertEqual(self.values(args, "--memory-swap"), ["1g"])
                 guard_env = [value for value in self.values(args, "--env")
                              if value.startswith("OPENCODE_GUARD_CPUS=")]
-                self.assertEqual(guard_env, ["OPENCODE_GUARD_CPUS=0.5", "OPENCODE_GUARD_CPUS=4"])
+                self.assertEqual(guard_env, ["OPENCODE_GUARD_CPUS=4"])
 
 
 class MountTests(unittest.TestCase):

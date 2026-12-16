@@ -111,7 +111,7 @@ opencode-sandbox --opencode-model=some-model
 
 - **Rootless gVisor:** Add `--gvisor` to use it with rootless Docker; it is not selected automatically.
   The tested `runsc` needs `--ignore-cgroups` to start rootlessly; with that setting the requested
-  memory, CPU, and PID limits are **not enforced** (a warning is printed). Rootful gVisor applies those limits.
+  requested limits are **not enforced** (a warning is printed). Rootful gVisor applies those limits.
 
   ```sh
   opencode-sandbox --runtime=docker --gvisor
@@ -131,7 +131,7 @@ opencode-sandbox --opencode-model=some-model
 - Project: Current directory, read/write
 - Session data: `.opencode-sandbox/`, mounted at `/root/.local/share/opencode`
 - Config: `$HOME/.config/opencode`, read-only unless `--edit-config` is given
-- Requested limits: `4g` RAM, 2 CPUs, 1024 processes
+- Requested limits: 1024 processes
 - DNS: `1.1.1.1` (offline uses the runtime's internal resolver)
 
 ```sh
@@ -178,7 +178,7 @@ basic file information checks.
 | Sysfs and cgroup symlink targets<br>Device and cgroup paths | Denied (guard) | Denied (guard) | Blocked (tmpfs) |
 | `uname`<br>Kernel identity | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |
 | `sysinfo`<br>Memory capacity and uptime | Host** | Host** | Partial (runsc)\* |
-| `sched_getaffinity`<br>Available CPUs | Synthetic (guard) | Synthetic (guard) | Host** |
+| `sched_getaffinity`<br>Available CPUs | Host** | Host** | Host** |
 | `statfs`/`fstatfs`<br>Filesystem capacity and type | Host** | Host** | Synthetic (runsc) |
 | `times`<br>Elapsed clock | Host** | Host** | Synthetic (runsc) |
 | `CPUID`<br>CPU model, vendor, features | Host** | Host** | Host** |
