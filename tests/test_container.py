@@ -11,15 +11,16 @@ from launcher_fixture import ROOT, LauncherTestCase, make_fake_runtime
 
 
 class LimitTests(LauncherTestCase):
-    """Default limits, forwarded overrides and guard memory."""
+    """Default limits, forwarded overrides and guard environment."""
 
-    def launch(self, runtime, *options):
+    def launch(self, runtime, *options, guarded=True):
         self.log.write_text("")
         env = dict(self.env, MEM_LIMIT="8g", CPUS_LIMIT="16",
                    PIDS_LIMIT="9999", DNS_SERVER="9.9.9.9")
+        guard = ["--guard=" + str(ROOT / "build/opencode-guard")] if guarded else ["--no-guard"]
         result = subprocess.run(
             ["bash", str(ROOT / "opencode-sandbox"),
-             f"--runtime={runtime}", "--no-guard", *options],
+             f"--runtime={runtime}", *guard, *options],
             cwd=self.project, env=env, input="y\n", text=True,
             capture_output=True, timeout=5,
         )
@@ -48,18 +49,23 @@ class LimitTests(LauncherTestCase):
         _, args = self.launch("podman", "--no-network", "--container-dns=9.9.9.9")
         self.assertEqual(self.values(args, "--dns"), ["9.9.9.9"])
 
+    def test_unguarded_launch_omits_guard_environment(self):
+        _, args = self.launch("docker", guarded=False)
+        guard_env = [value for value in self.values(args, "--env")
+                     if value.startswith("OPENCODE_GUARD_")]
+        self.assertEqual(guard_env, [])
+
     def test_fixed_defaults_ignore_ambient_resource_variables(self):
         for runtime in ("docker", "podman"):
             with self.subTest(runtime=runtime):
                 result, args = self.launch(runtime)
-                for option in ("--memory", "--memory-swap", "--cpus"):
-                    self.assertEqual(self.values(args, option), [])
-                for option, expected in (("--pids-limit", "1024"),
+                for option, expected in (("--memory", "4g"), ("--memory-swap", "4g"),
+                                         ("--cpus", "2"), ("--pids-limit", "1024"),
                                          ("--dns", "1.1.1.1")):
                     self.assertEqual(self.values(args, option), [expected])
-                self.assertFalse(any(value.startswith("OPENCODE_GUARD_MEMORY=")
-                                     for value in self.values(args, "--env")))
-                self.assertIn("unlimited RAM | unlimited CPUs | 1024 processes", result.stdout)
+                guard_env = self.values(args, "--env")
+                self.assertIn("OPENCODE_GUARD_CPUS=2", guard_env)
+                self.assertIn("4g RAM | 2 CPUs | 1024 processes", result.stdout)
 
     def test_repeated_overrides_and_memory_swap_coupling(self):
         for runtime in ("docker", "podman"):
@@ -74,19 +80,19 @@ class LimitTests(LauncherTestCase):
                 self.assertEqual(self.values(args, "--pids-limit")[-1], "256")
                 self.assertEqual(self.values(args, "--dns"), ["8.8.8.8", "9.9.9.9"])
                 self.assertEqual(self.values(args, "--label"), ["a", "b"])
-                self.assertIn("OPENCODE_GUARD_MEMORY=1.5GB", self.values(args, "--env"))
                 self.assertIn("OPENCODE_GUARD_CPUS=0.5", self.values(args, "--env"))
                 self.assertIn("1.5GB RAM | 0.5 CPUs | 256 processes", result.stdout)
 
-    def test_explicit_swap_and_guard_environment_override_follow_defaults(self):
+    def test_explicit_swap_and_guard_cpu_override_follow_defaults(self):
         for runtime in ("docker", "podman"):
             with self.subTest(runtime=runtime):
                 _, args = self.launch(runtime, "--container-memory=512m",
-                    "--container-memory-swap=1g", "--container-env=OPENCODE_GUARD_MEMORY=256m")
+                    "--container-memory-swap=1g", "--container-cpus=0.5",
+                    "--container-env=OPENCODE_GUARD_CPUS=4")
                 self.assertEqual(self.values(args, "--memory-swap"), ["512m", "1g"])
                 guard_env = [value for value in self.values(args, "--env")
-                             if value.startswith("OPENCODE_GUARD_MEMORY=")]
-                self.assertEqual(guard_env, ["OPENCODE_GUARD_MEMORY=512m", "OPENCODE_GUARD_MEMORY=256m"])
+                             if value.startswith("OPENCODE_GUARD_CPUS=")]
+                self.assertEqual(guard_env, ["OPENCODE_GUARD_CPUS=0.5", "OPENCODE_GUARD_CPUS=4"])
 
 
 class MountTests(unittest.TestCase):
@@ -163,6 +169,17 @@ class MountTests(unittest.TestCase):
         ignore.write_text("custom-rule\n")
         self.launch("docker")
         self.assertEqual(ignore.read_text(), "custom-rule\n")
+
+    def test_podman_proc_masks_only_apply_without_guard(self):
+        for guarded in (True, False):
+            with self.subTest(guarded=guarded):
+                _, args = self.launch("podman", *([] if guarded else ["--no-guard"]))
+                masks = [args[i + 1] for i, arg in enumerate(args)
+                         if arg == "--security-opt" and args[i + 1].startswith("mask=")]
+                self.assertEqual("--security-opt" in args, True)
+                self.assertIn("mask=/proc/cmdline", masks)
+                self.assertEqual("mask=/proc/cpuinfo" in masks, not guarded)
+                self.assertEqual("mask=/proc/meminfo" in masks, not guarded)
 
     def test_config_mode_and_summary_agree(self):
         for runtime in ("docker", "podman"):

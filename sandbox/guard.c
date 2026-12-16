@@ -1,8 +1,5 @@
-/* Container entrypoint: broker file content and synthetic system information.
- * Procfs is denied except synthetic records and guarded-tree process data.
- * Requires the launcher's namespaces; not a hardware-anonymity boundary. */
+// Guard entrypoint: supervises the command and mediates file access.
 #define _GNU_SOURCE
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/audit.h>
@@ -11,10 +8,9 @@
 #include <linux/openat2.h>
 #include <linux/seccomp.h>
 #include <limits.h>
-#include <netinet/in.h>
 #include <poll.h>
-#include <signal.h>
 #include <sched.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,17 +19,12 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
-#include <sys/sysinfo.h>
 #include <sys/types.h>
-#include <sys/times.h>
-#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 #if defined(__x86_64__)
@@ -46,48 +37,36 @@
 #error "guard supports native x86-64 and aarch64 only"
 #endif
 
-/* ---- System-call rules and sandbox identity ---- */
+#define ARRAY_SIZE(items) (sizeof(items) / sizeof(*(items)))
 
-static unsigned long memory_bytes;
-static cpu_set_t cpu_mask;
-static size_t cpu_mask_size;
-static char *cpu_info;
-static volatile pid_t target_pid;
-static int block_log = -1;
-static unsigned long long start_ticks;
-static time_t start_seconds;
-static int offline;
+// ---- State ----
 
-/* Fixed synthetic replies; the notification handler copies these out. */
-static struct utsname fixed_uname = {.sysname = "Linux",
-                                     .nodename = "opencode",
-                                     .release = "6.1.0-sandbox",
-                                     .version = "#1 SMP",
-                                     .machine = MACHINE,
-                                     .domainname = "(none)"};
-/* Memory fields are filled from the budget once it is known. */
-static struct sysinfo fixed_sysinfo;
-/* Reporting real capacity, usage, fsid or inode counts would fingerprint
- * the host, so statfs answers with a fixed virtual volume. */
-static struct statfs fixed_volume = {.f_type = TMPFS_MAGIC, .f_bsize = 4096,
-                                     .f_blocks = 1048576, .f_bfree = 524288,
-                                     .f_bavail = 524288, .f_files = 1048576,
-                                     .f_ffree = 524288, .f_namelen = 255,
-                                     .f_frsize = 4096};
+static volatile pid_t child_pid;
+static volatile sig_atomic_t child_exited;
 
-static int proc_number(pid_t pid, const char *field, int base) {
-    char name[80], line[256];
-    snprintf(name, sizeof(name), "/proc/%d/status", pid);
-    FILE *file = fopen(name, "re");
-    if (!file)
-        return -1;
+// ---- Shared helpers ----
+
+static int in_list(const char *value, const char *const *items, size_t count) {
+    for (size_t i = 0; i < count; i++)
+        if (!strcmp(value, items[i]))
+            return 1;
+    return 0;
+}
+
+// Reads one integer field from /proc/<pid>/status.
+static int proc_status_int(pid_t pid, const char *field, int base) {
+    char path[80], line[256];
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    FILE *file = fopen(path, "re");
+    if (!file) return -1;
     int value = -1;
+    size_t field_len = strlen(field);
     while (fgets(line, sizeof(line), file)) {
-        if (strncmp(line, field, strlen(field)))
+        if (strncmp(line, field, field_len))
             continue;
         char *end;
-        unsigned long parsed = strtoul(line + strlen(field), &end, base);
-        if (end != line + strlen(field) && parsed <= INT_MAX)
+        unsigned long parsed = strtoul(line + field_len, &end, base);
+        if (end != line + field_len && parsed <= INT_MAX)
             value = (int)parsed;
         break;
     }
@@ -95,24 +74,15 @@ static int proc_number(pid_t pid, const char *field, int base) {
     return value;
 }
 
-static unsigned long long clock_ticks(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_BOOTTIME, &now);
-    unsigned long ticks = sysconf(_SC_CLK_TCK);
-    return (unsigned long long)now.tv_sec * ticks +
-           (unsigned long long)now.tv_nsec * ticks / 1000000000;
-}
-
-/* Only the guarded command's process tree may expose process records. */
-static int guarded_process(pid_t pid) {
+// Checks if pid is the child or one of its descendants.
+static int is_guarded_process(pid_t pid) {
     pid_t supervisor = getpid();
     for (int depth = 0; pid > 0 && depth < 1024; depth++) {
-        if (pid == target_pid)
+        if (pid == child_pid)
             return 1;
-        int parent = proc_number(pid, "PPid:", 10);
+        int parent = proc_status_int(pid, "PPid:", 10);
         if (parent == pid)
             return 0;
-        /* Detached children are reparented to the supervisor. */
         if (parent == supervisor)
             return 1;
         pid = parent;
@@ -120,282 +90,55 @@ static int guarded_process(pid_t pid) {
     return 0;
 }
 
-static int available_resources(void) {
-    struct sysinfo info;
-    cpu_set_t available;
-    if (sysinfo(&info) || sched_getaffinity(0, sizeof(available), &available))
-        return -1;
-    memory_bytes = info.totalram * info.mem_unit;
-    int count = CPU_COUNT(&available);
-    if (!count)
-        return -1;
-    const char *limit = getenv("OPENCODE_GUARD_CPUS");
-    if (limit) {
-        char *end;
-        errno = 0;
-        long double value = strtold(limit, &end);
-        if (*limit < '0' || *limit > '9' || *end || errno || value < 0)
-            return -1;
-        if (value > 0 && value < count) {
-            count = (int)value;
-            if (value > count)
-                count++;
-        }
-    }
-    CPU_ZERO(&cpu_mask);
-    cpu_mask_size = ((count + sizeof(unsigned long) * 8 - 1) /
-                     (sizeof(unsigned long) * 8)) * sizeof(unsigned long);
-    size_t length = (size_t)count * 128 + 1, used = 0;
-    cpu_info = malloc(length);
-    if (!cpu_info)
-        return -1;
-    for (int i = 0; i < count; i++) {
-        CPU_SET(i, &cpu_mask);
-        used += snprintf(cpu_info + used, length - used,
-                         "processor\t: %d\nmodel name\t: Sandbox CPU\n"
-#ifdef __x86_64__
-                         "flags\t\t: sse sse2 pni\n"
-#endif
-                         "\n", i);
-    }
-    return 0;
+static pid_t thread_group(pid_t tid) {
+    return proc_status_int(tid, "Tgid:", 10);
 }
 
-/* Parse runtime memory units without accepting overflow. */
-static int parse_memory_limit(void) {
-    const char *text = getenv("OPENCODE_GUARD_MEMORY");
-    if (!text)
-        return 0;
-    if (*text < '0' || *text > '9')
-        return -1;
-    char *end;
-    errno = 0;
-    long double value = strtold(text, &end);
-    if (errno || value < 0)
-        return -1;
-    while (*end == ' ')
-        end++;
-    unsigned power = 0;
-    if (*end && *end != 'b' && *end != 'B') {
-        const char *units = "kKmMgGtTpP", *unit = strchr(units, *end++);
-        if (!unit)
-            return -1;
-        power = (unit - units) / 2 + 1;
-    }
-    if (*end == 'b' || *end == 'B')
-        end++;
-    if (*end)
-        return -1;
-    while (power) {
-        value *= 1024;
-        power--;
-    }
-    if (value > ULONG_MAX)
-        return -1;
-    if (value && value < memory_bytes)
-        memory_bytes = (unsigned long)value;
-    return 0;
-}
-
-/* Read the offline mode. */
-static void parse_offline(void) {
-    const char *value = getenv("OPENCODE_GUARD_OFFLINE");
-    if (value && !strcmp(value, "1"))
-        offline = 1;
-}
-
-/* Offline verdict for one socket address: 0 allows it, otherwise an errno. */
-static int offline_verdict(int family, const uint8_t *b) {
-    static const uint8_t zeros[16] = {0};
-    if (family == AF_INET6 && !memcmp(b, zeros, 10) &&
-        b[10] == 0xFF && b[11] == 0xFF) {
-        family = AF_INET;                               /* IPv4-mapped */
-        b += 12;
-    }
-    if (family == AF_INET)
-        return b[0] == 127 || b[0] == 10 ||            /* loopback, 10/8 */
-               b[0] == 169 ||                          /* link-local */
-               (b[0] == 172 && (b[1] & 0xF0) == 0x10) ||   /* 172.16/12 */
-               (b[0] == 192 && b[1] == 168) ||         /* 192.168/16 */
-               (b[0] == 100 && (b[1] & 0xC0) == 0x40)     /* 100.64/10 */
-                   ? 0 : EHOSTUNREACH;
-    if (!memcmp(b, zeros, 15) && b[15] < 2)
-        return 0;                                       /* :: and ::1 */
-    return (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) ||   /* fe80::/10 */
-           b[0] == 0xFC || b[0] == 0xFD                 /* fc00::/7 */
-               ? 0 : EHOSTUNREACH;
-}
-
-/* Ask the guard to check file opens and hide host-only details. */
-#define DENY_SYSCALL(n) \
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_##n, 0, 1), \
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
-#define BROKER_SYSCALL(n) \
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_##n, 0, 1), \
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF)
-/* O_PATH is metadata-only. Inspect scalar flags in-kernel, without a race. */
-#define OPEN_SYSCALL(n, arg) \
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_##n, 0, 4), \
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[arg])), \
-    BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_PATH, 0, 1), \
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW), \
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF)
-
-static const struct sock_filter filter[] = {
-    /* Only handle calls made for this processor type. */
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
-#ifdef __x86_64__
-    /* 32-bit Wine sets its TLS before it can run. Allow only that i386
-     * setup call; every other i386 syscall stays unavailable. */
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NATIVE_ARCH, 5, 0),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_I386, 0, 3),
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 243, 0, 1),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
-#else
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NATIVE_ARCH, 1, 0),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
-#endif
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-#ifdef __x86_64__
-    BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x40000000, 0, 1),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
-#endif
-    /* Do not let the command replace this filter. */
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 8),
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_SET_SECCOMP, 0, 1),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_GET_SPECULATION_CTRL, 0, 1),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_SET_SPECULATION_CTRL, 0, 1),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-    DENY_SYSCALL(seccomp),
-    DENY_SYSCALL(io_uring_setup),
-    DENY_SYSCALL(io_uring_enter),
-    DENY_SYSCALL(io_uring_register),
-    DENY_SYSCALL(ptrace),
-    DENY_SYSCALL(process_vm_readv),
-    DENY_SYSCALL(process_vm_writev),
-    DENY_SYSCALL(pidfd_getfd),
-    DENY_SYSCALL(open_by_handle_at),
-    DENY_SYSCALL(name_to_handle_at),
-    DENY_SYSCALL(mount),
-    DENY_SYSCALL(umount2),
-    DENY_SYSCALL(move_mount),
-    DENY_SYSCALL(open_tree),
-    DENY_SYSCALL(fsopen),
-    DENY_SYSCALL(fsconfig),
-    DENY_SYSCALL(fsmount),
-    DENY_SYSCALL(fspick),
-    DENY_SYSCALL(mount_setattr),
-    DENY_SYSCALL(chroot),
-    DENY_SYSCALL(pivot_root),
-    DENY_SYSCALL(unshare),
-    DENY_SYSCALL(setns),
-    DENY_SYSCALL(bpf),
-    DENY_SYSCALL(perf_event_open),
-    DENY_SYSCALL(syslog),
-#ifdef __NR_statmount
-    DENY_SYSCALL(statmount),
-#endif
-#ifdef __NR_listmount
-    DENY_SYSCALL(listmount),
-#endif
-    DENY_SYSCALL(adjtimex),
-    DENY_SYSCALL(clock_adjtime),
-    DENY_SYSCALL(userfaultfd),
-    BROKER_SYSCALL(statfs),
-    BROKER_SYSCALL(fstatfs),
-    BROKER_SYSCALL(sched_getaffinity),
-    BROKER_SYSCALL(getcpu),
-    BROKER_SYSCALL(times),
-#ifdef __NR_readlink
-    BROKER_SYSCALL(readlink),
-#endif
-    BROKER_SYSCALL(readlinkat),
-#ifdef __NR_open
-    OPEN_SYSCALL(open, 1),
-#endif
-#ifdef __NR_creat
-    BROKER_SYSCALL(creat),
-#endif
-    OPEN_SYSCALL(openat, 2),
-    BROKER_SYSCALL(openat2),
-    BROKER_SYSCALL(uname),
-    BROKER_SYSCALL(sysinfo),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-};
-
-/* Built at startup when offline mode appends the connection rules. */
-static struct sock_filter offline_filter[sizeof(filter) / sizeof(*filter) + 6];
-
-/* ---- Read the command's request and process details ---- */
-
-/* Check that a file request is still current. */
-static int valid(int listener, uint64_t id) {
+static int valid_request(int listener, uint64_t id) {
     return ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0;
 }
 
-/* Copy data to or from the command; return an errno on failure. */
-static int target_memory(pid_t pid, uint64_t addr, void *buf, size_t len, int to_target) {
+// Reads from or writes to the target process memory.
+static int copy_target_memory(pid_t pid, uint64_t addr, void *buf, size_t len, int write) {
+    char path[80];
+    snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+    int fd = open(path, (write ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+    if (fd < 0)
+        return errno;
     size_t done = 0;
     while (done < len) {
-        struct iovec local = {(char *)buf + done, len - done};
-        struct iovec remote = {(void *)(uintptr_t)(addr + done), len - done};
-        ssize_t n = syscall(to_target ? SYS_process_vm_writev : SYS_process_vm_readv,
-                            pid, &local, 1, &remote, 1, 0);
+        ssize_t n = write ?
+            pwrite(fd, (char *)buf + done, len - done, (off_t)(addr + done)) :
+            pread(fd, (char *)buf + done, len - done, (off_t)(addr + done));
         if (n < 0 && errno == EINTR)
             continue;
-        /* Read arguments when direct memory access is unavailable. */
-        if (n < 0 && (errno == EFAULT || errno == EPERM) && !to_target) {
-            char name[80];
-            snprintf(name, sizeof(name), "/proc/%d/mem", pid);
-            int fd = open(name, O_RDONLY | O_CLOEXEC);
-            if (fd < 0)
-                return errno;
-            do {
-                n = pread(fd, (char *)buf + done, len - done, (off_t)(addr + done));
-            } while (n < 0 && errno == EINTR);
-            int error = errno;
+        if (n <= 0) {
+            int error = n < 0 && errno != EIO ? errno : EFAULT;
             close(fd);
-            if (n < 0)
-                return error == EIO ? EFAULT : error;
+            return error;
         }
-        if (n <= 0)
-            return n < 0 ? errno : EFAULT;
         done += (size_t)n;
     }
+    close(fd);
     return 0;
 }
 
-/* Inspect one address argument of a guarded connect, sendto or sendmsg. */
-static int check_offline_address(pid_t pid, uint64_t address, uint64_t length) {
-    if (!offline || !address || length < 2)
-        return 0;
-    uint8_t storage[24] = {0};                     /* sockaddr_in6 covers both families */
-    if (target_memory(pid, address, storage,
-                      length < sizeof(storage) ? length : sizeof(storage), 0))
-        return 0;
-    uint16_t family;
-    memcpy(&family, storage, sizeof(family));
-    if (family == AF_INET)
-        return offline_verdict(AF_INET, storage + 4);
-    if (family == AF_INET6)
-        return offline_verdict(AF_INET6, storage + 8);
-    return 0;                                      /* unix sockets and netlink */
+static int read_target_memory(pid_t pid, uint64_t addr, void *buf, size_t len) {
+    return copy_target_memory(pid, addr, buf, len, 0);
 }
 
-/* Safely copy a file name from the command. */
-static int target_path(pid_t pid, uint64_t addr, char out[4096]) {
+static int write_target_memory(pid_t pid, uint64_t addr, const void *buf, size_t len) {
+    return copy_target_memory(pid, addr, (void *)buf, len, 1);
+}
+
+// Copies a path string from the target process.
+static int read_target_path(pid_t pid, uint64_t addr, char out[4096]) {
     size_t pos = 0;
     while (pos < 4096) {
         size_t n = 256 - ((addr + pos) & 255);
         if (n > 4096 - pos)
             n = 4096 - pos;
-        int error = target_memory(pid, addr + pos, out + pos, n, 0);
+        int error = read_target_memory(pid, addr + pos, out + pos, n);
         if (error)
             return error;
         if (memchr(out + pos, 0, n))
@@ -405,273 +148,320 @@ static int target_path(pid_t pid, uint64_t addr, char out[4096]) {
     return ENAMETOOLONG;
 }
 
-/* Check the opened file itself, not just the name used to reach it. */
-static int fd_path(int fd, char path[4096]) {
-    char name[80];
-    snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(name, path, 4095);
+// Finds the path for an open file descriptor.
+static int read_fd_path(int fd, char path[4096]) {
+    char link[80];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, path, 4095);
     if (n < 0)
         return 0;
     path[n] = 0;
     return 1;
 }
 
-/* A thread may refer to its thread group through /proc/self. */
-static pid_t target_group(pid_t tid) {
-    return proc_number(tid, "Tgid:", 10);
+// Parses /proc/<pid> and returns the part after it.
+static const char *proc_path_suffix(const char *path, int *pid) {
+    int offset = 0;
+    if (sscanf(path, "/proc/%d%n", pid, &offset) != 1)
+        return NULL;
+    return path + offset;
 }
 
-static int own_proc(const char *path, pid_t tid) {
-    char root[80];
-    snprintf(root, sizeof(root), "/proc/%d", target_group(tid));
-    size_t n = strlen(root);
-    return !strncmp(path, root, n) && (!path[n] || path[n] == '/');
+static int is_own_proc(const char *path, pid_t tid) {
+    int pid;
+    const char *suffix = proc_path_suffix(path, &pid);
+    return suffix && pid == thread_group(tid) && (!*suffix || *suffix == '/');
 }
 
-/* Synthetic content is immutable, including through mmap and inherited fds. */
-static int content_fd(const char *text) {
-    int fd = syscall(SYS_memfd_create, "sandbox-info", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    if (fd < 0)
+static int is_own_exe_path(const char *path, pid_t tid) {
+    pid_t group = thread_group(tid);
+    char expected[96];
+    snprintf(expected, sizeof(expected), "/proc/%d/exe", group);
+    if (!strcmp(path, expected))
+        return 1;
+    snprintf(expected, sizeof(expected), "/proc/%d/task/%d/exe", group, tid);
+    return !strcmp(path, expected);
+}
+
+// ---- Synthetic ----
+
+// -- CPU info --
+static cpu_set_t allowed_cpus;
+static size_t allowed_cpus_size;
+static char *cpuinfo_text;
+
+static int setup_cpuinfo(void) {
+    cpu_set_t available;
+    if (sched_getaffinity(0, sizeof(available), &available))
         return -1;
+    int count = CPU_COUNT(&available);
+    if (!count) return -1;
+    const char *limit = getenv("OPENCODE_GUARD_CPUS");
+    if (limit) {
+        char *end;
+        errno = 0;
+        long double value = strtold(limit, &end);
+        if (*limit < '0' || *limit > '9' || *end || errno || value < 0)
+            return -1;
+        if (value > 0 && value < count)
+            count = (int)value + (value > (int)value);
+    }
+    CPU_ZERO(&allowed_cpus);
+    allowed_cpus_size = ((count + sizeof(unsigned long) * 8 - 1) /
+                         (sizeof(unsigned long) * 8)) * sizeof(unsigned long);
+    size_t length = (size_t)count * 128 + 1, used = 0;
+    cpuinfo_text = malloc(length);
+    if (!cpuinfo_text) return -1;
+    for (int i = 0; i < count; i++) {
+        CPU_SET(i, &allowed_cpus);
+        int written = snprintf(cpuinfo_text + used, length - used,
+                               "processor\t: %d\nmodel name\t: Sandbox CPU\n"
+#ifdef __x86_64__
+                               "flags\t\t: sse sse2 pni\n"
+#endif
+                               "\n", i);
+        if (written < 0 || (size_t)written >= length - used) return -1;
+        used += (size_t)written;
+    }
+    return 0;
+}
+
+// -- Uname --
+static struct utsname sandbox_uname = {.sysname = "Linux",
+                                       .nodename = "opencode",
+                                       .release = "6.1.0-sandbox",
+                                       .version = "#1 SMP",
+                                       .machine = MACHINE,
+                                       .domainname = "(none)"};
+
+// -- /etc/resolv.conf --
+static const char *resolv_conf_text = "nameserver 1.1.1.1\n";
+static dev_t resolv_device;
+static ino_t resolv_inode;
+static int resolv_known;
+
+static void setup_resolv_conf(void) {
+    const char *dns = getenv("OPENCODE_GUARD_DNS");
+    if (dns) resolv_conf_text = dns;
+    struct stat info;
+    if (!stat("/etc/resolv.conf", &info)) {
+        resolv_device = info.st_dev;
+        resolv_inode = info.st_ino;
+        resolv_known = 1;
+    }
+}
+
+// -- File content --
+static int sealed_memfd(const char *text) {
+    int fd = syscall(SYS_memfd_create, "sandbox-info", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     size_t size = strlen(text);
-    if (write(fd, text, size) == (ssize_t)size && lseek(fd, 0, SEEK_SET) == 0 &&
-        !fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL))
-        return fd;
-    int error = errno;
-    close(fd);
-    errno = error ? error : EIO;
-    return -1;
+    if (fd < 0 || write(fd, text, size) != (ssize_t)size || lseek(fd, 0, SEEK_SET) ||
+        fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) {
+        int error = errno;
+        if (fd >= 0) close(fd);
+        errno = error ? error : EIO;
+        return -1;
+    }
+    return fd;
 }
 
-static int same_file(int fd, const char *name) {
-    struct stat a, b;
-    return !fstat(fd, &a) && !stat(name, &b) &&
-           a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+static const char *fake_file_text(const char *path, const struct stat *file) {
+    if (!strcmp(path, "/proc/cpuinfo"))
+        return cpuinfo_text;
+    if ((resolv_known && file->st_dev == resolv_device &&
+         file->st_ino == resolv_inode) || !strcmp(path, "/etc/resolv.conf"))
+        return resolv_conf_text;
+    return NULL;
 }
 
-/* Decide once what an open yields: sealed synthetic content where fixed
- * replies exist, otherwise the real file when acceptable. Match the resolved
- * object, not the spelling supplied by an untrusted task. Return the fd to
- * inject, or -1 with errno set. */
+// ---- Seccomp filter ----
+
+static struct sock_filter filter[256];
+static size_t filter_len;
+
+static void emit(unsigned code, unsigned k) {
+    filter[filter_len++] = (struct sock_filter){code, 0, 0, k};
+}
+
+static void emit_jump(unsigned code, unsigned k, unsigned char jt, unsigned char jf) {
+    filter[filter_len++] = (struct sock_filter){code, jt, jf, k};
+}
+
+static void deny_syscall(int nr) {
+    emit_jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1);
+    emit(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+}
+
+static void broker_syscall(int nr) {
+    emit_jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1);
+    emit(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
+}
+
+static void open_syscall(int nr, int arg) {
+    emit_jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 4);
+    emit(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[arg]));
+    emit_jump(BPF_JMP | BPF_JSET | BPF_K, O_PATH, 0, 1);
+    emit(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    emit(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
+}
+
+static const int blocked_prctl_ops[] = {
+    PR_SET_SECCOMP, PR_GET_SPECULATION_CTRL, PR_SET_SPECULATION_CTRL,
+};
+
+static const int denied_syscalls[] = {
+    __NR_seccomp, __NR_io_uring_setup, __NR_io_uring_enter,
+    __NR_io_uring_register, __NR_ptrace, __NR_process_vm_readv,
+    __NR_process_vm_writev, __NR_pidfd_getfd, __NR_open_by_handle_at,
+    __NR_name_to_handle_at, __NR_mount, __NR_umount2, __NR_move_mount,
+    __NR_open_tree, __NR_fsopen, __NR_fsconfig, __NR_fsmount, __NR_fspick,
+    __NR_mount_setattr, __NR_chroot, __NR_pivot_root, __NR_unshare,
+    __NR_setns, __NR_bpf, __NR_perf_event_open, __NR_syslog,
+#ifdef __NR_statmount
+    __NR_statmount,
+#endif
+#ifdef __NR_listmount
+    __NR_listmount,
+#endif
+    __NR_adjtimex, __NR_clock_adjtime, __NR_userfaultfd,
+};
+
+static const int brokered_syscalls[] = {
+    __NR_sched_getaffinity,
+#ifdef __NR_readlink
+    __NR_readlink,
+#endif
+    __NR_readlinkat,
+#ifdef __NR_creat
+    __NR_creat,
+#endif
+    __NR_openat2,
+    __NR_uname,
+};
+
+struct open_syscall_rule {
+    int nr;
+    int arg;
+};
+
+static const struct open_syscall_rule open_syscalls[] = {
+#ifdef __NR_open
+    {__NR_open, 1},
+#endif
+    {__NR_openat, 2},
+};
+
+// Builds the seccomp filter for the workload process.
+static void build_filter(void) {
+    emit(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
+#ifdef __x86_64__
+    emit_jump(BPF_JMP | BPF_JEQ | BPF_K, NATIVE_ARCH, 5, 0);
+    emit_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_I386, 0, 3);
+    emit(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    emit_jump(BPF_JMP | BPF_JEQ | BPF_K, 243, 0, 1);
+    emit(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    emit(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+#else
+    emit_jump(BPF_JMP | BPF_JEQ | BPF_K, NATIVE_ARCH, 1, 0);
+    emit(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+#endif
+    emit(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+#ifdef __x86_64__
+    emit_jump(BPF_JMP | BPF_JSET | BPF_K, 0x40000000, 0, 1);
+    emit(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+#endif
+    emit_jump(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0,
+              (unsigned char)(1 + 2 * ARRAY_SIZE(blocked_prctl_ops) + 1));
+    emit(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+    for (size_t i = 0; i < ARRAY_SIZE(blocked_prctl_ops); i++) {
+        emit_jump(BPF_JMP | BPF_JEQ | BPF_K, blocked_prctl_ops[i], 0, 1);
+        emit(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    }
+    emit(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    for (size_t i = 0; i < ARRAY_SIZE(denied_syscalls); i++)
+        deny_syscall(denied_syscalls[i]);
+    for (size_t i = 0; i < ARRAY_SIZE(brokered_syscalls); i++)
+        broker_syscall(brokered_syscalls[i]);
+    for (size_t i = 0; i < ARRAY_SIZE(open_syscalls); i++)
+        open_syscall(open_syscalls[i].nr, open_syscalls[i].arg);
+    emit(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+}
+
+// ---- File access policy ----
+
+static const char *const guarded_proc_files[] = {
+    "stat", "cmdline", "environ", "statm",
+};
+
+static const char *const readable_proc_files[] = {
+    "/proc/meminfo", "/proc/stat", "/proc/uptime",
+};
+
+static const unsigned long blocked_fs_types[] = {
+    SYSFS_MAGIC, CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC,
+};
+
+static int is_blocked_fs(unsigned long type) {
+    for (size_t i = 0; i < ARRAY_SIZE(blocked_fs_types); i++)
+        if (type == blocked_fs_types[i])
+            return 1;
+    return 0;
+}
+
+// Checks an opened file and returns the allowed fd or -1.
 static int decide_open(int opened, uint64_t flags, pid_t tid) {
     char path[4096];
     struct statfs fs;
-    if (!fd_path(opened, path) || fstatfs(opened, &fs)) {
+    struct stat file;
+    int pid = 0;
+    if (!read_fd_path(opened, path) || fstatfs(opened, &fs) || fstat(opened, &file))
+        goto deny;
+    const char *text = fake_file_text(path, &file);
+    if (fs.f_type == PROC_SUPER_MAGIC) {
+        const char *suffix = proc_path_suffix(path, &pid);
+        if (suffix && *suffix == '/' && is_guarded_process(pid)) {
+            const char *name = suffix + 1;
+            if (in_list(name, guarded_proc_files, ARRAY_SIZE(guarded_proc_files)))
+                return opened;
+        }
+    }
+    if (text) {
         close(opened);
-        errno = EACCES;
-        return -1;
-    }
-    const char *text = NULL;
-    char process[8192];
-    char *dynamic = NULL;
-    int pid = 0, offset = 0;
-    if (fs.f_type == PROC_SUPER_MAGIC &&
-        sscanf(path, "/proc/%d/%n", &pid, &offset) == 1 && offset &&
-        !strcmp(path + offset, "stat") && guarded_process(pid)) {
-        /* Preserve process identity and ownership, not boot time, CPU number,
-         * kernel addresses, device identifiers or scheduler metadata. */
-        char original[8192];
-        ssize_t n = pread(opened, original, sizeof(original) - 1, 0);
-        if (n <= 0)
-            goto invalid;
-        original[n] = 0;
-        char *end = strrchr(original, ')');
-        if (!end || end[1] != ' ')
-            goto invalid;
-        size_t used = (size_t)(end - original + 1);
-        memcpy(process, original, used);
-        char *save = NULL;
-        char *part = strtok_r(end + 2, " \n", &save);
-        for (int field = 3; field <= 52; field++) {
-            if (!part)
-                goto invalid;
-            const char *value = "0";
-            char ticks[32];
-            if ((field >= 3 && field <= 6) || field == 14 || field == 15 ||
-                field == 20 || field == 23 || field == 24)
-                value = part;
-            if (field == 18)
-                value = "20";
-            if (field == 22) {
-                unsigned long long actual = strtoull(part, NULL, 10);
-                snprintf(ticks, sizeof(ticks), "%llu", actual > start_ticks ? actual - start_ticks : 1);
-                value = ticks;
-            }
-            int count = snprintf(process + used, sizeof(process) - used, " %s", value);
-            if (count < 0 || (size_t)count >= sizeof(process) - used)
-                goto invalid;
-            used += count;
-            part = strtok_r(NULL, " \n", &save);
-        }
-        process[used++] = '\n';
-        process[used] = 0;
-        text = process;
-    }
-    else if (fs.f_type == PROC_SUPER_MAGIC &&
-             sscanf(path, "/proc/%d/%n", &pid, &offset) == 1 && offset &&
-             !strcmp(path + offset, "statm") && guarded_process(pid)) {
-        ssize_t n = pread(opened, process, sizeof(process) - 1, 0);
-        if (n <= 0)
-            goto invalid;
-        process[n] = 0;
-        unsigned long long size, resident, shared, code, library, data, dirty;
-        if (sscanf(process, "%llu %llu %llu %llu %llu %llu %llu",
-                   &size, &resident, &shared, &code, &library, &data, &dirty) != 7)
-            goto invalid;
-        snprintf(process, sizeof(process), "%llu %llu 0 0 0 %llu 0\n",
-                 size, resident, data);
-        text = process;
-    }
-    else if (fs.f_type == PROC_SUPER_MAGIC && !strcmp(path, "/proc/cpuinfo"))
-        text = cpu_info;
-    else if (fs.f_type == PROC_SUPER_MAGIC && !strcmp(path, "/proc/meminfo")) {
-        /* Report the guard's memory budget, not current host usage. */
-        unsigned long kb = memory_bytes / 1024;
-        snprintf(process, sizeof(process),
-                 "MemTotal:       %lu kB\n"
-                 "MemFree:        %lu kB\n"
-                 "MemAvailable:   %lu kB\n"
-                 "Buffers:             0 kB\n"
-                 "Cached:              0 kB\n"
-                 "SwapCached:          0 kB\n"
-                 "Active:              0 kB\n"
-                 "Inactive:            0 kB\n"
-                 "Active(anon):        0 kB\n"
-                 "Inactive(anon):      0 kB\n"
-                 "Active(file):        0 kB\n"
-                 "Inactive(file):      0 kB\n"
-                 "Unevictable:         0 kB\n"
-                 "Mlocked:             0 kB\n"
-                 "SwapTotal:           0 kB\n"
-                 "SwapFree:            0 kB\n"
-                 "Dirty:               0 kB\n"
-                 "Writeback:           0 kB\n"
-                 "AnonPages:           0 kB\n"
-                 "Mapped:              0 kB\n"
-                 "Shmem:               0 kB\n"
-                 "KReclaimable:        0 kB\n"
-                 "Slab:                0 kB\n"
-                 "SReclaimable:        0 kB\n"
-                 "SUnreclaim:          0 kB\n"
-                 "KernelStack:         0 kB\n"
-                 "PageTables:          0 kB\n"
-                 "NFS_Unstable:        0 kB\n"
-                 "Bounce:              0 kB\n"
-                 "WritebackTmp:        0 kB\n"
-                 "CommitLimit:    %lu kB\n"
-                 "Committed_AS:        0 kB\n"
-                 "VmallocTotal:        0 kB\n"
-                 "VmallocUsed:         0 kB\n"
-                 "VmallocChunk:        0 kB\n"
-                 "Percpu:              0 kB\n"
-                 "HardwareCorrupted:   0 kB\n"
-                 "AnonHugePages:       0 kB\n"
-                 "ShmemHugePages:      0 kB\n"
-                 "ShmemPmdMapped:      0 kB\n"
-                 "FileHugePages:       0 kB\n"
-                 "FilePmdMapped:       0 kB\n"
-                 "HugePages_Total:     0\n"
-                 "HugePages_Free:      0\n"
-                 "HugePages_Rsvd:      0\n"
-                 "HugePages_Surp:      0\n"
-                 "Hugepagesize:     2048 kB\n"
-                 "Hugetlb:             0 kB\n"
-                 "DirectMap4k:         0 kB\n"
-                 "DirectMap2M:         0 kB\n"
-                 "DirectMap1G:         0 kB\n",
-                 kb, kb, kb, kb);
-        text = process;
-    }
-    else if (fs.f_type == PROC_SUPER_MAGIC && !strcmp(path, "/proc/stat")) {
-        /* Boot time is the guard's start, matching sysinfo uptime and the
-         * synthetic process start times. CPU time is reported as idle. */
-        int cpus = CPU_COUNT(&cpu_mask);
-        unsigned long long elapsed = clock_ticks() - start_ticks;
-        size_t length = (size_t)(cpus + 1) * 128 + 64;
-        dynamic = malloc(length);
-        if (!dynamic)
-            goto invalid;
-        size_t used = 0;
-        for (int cpu = -1; cpu < cpus; cpu++) {
-            char name[32];
-            if (cpu < 0)
-                snprintf(name, sizeof(name), "cpu");
-            else
-                snprintf(name, sizeof(name), "cpu%d", cpu);
-            unsigned long long idle = cpu < 0 ? elapsed * cpus : elapsed;
-            int count = snprintf(dynamic + used, length - used,
-                                 "%s 0 0 0 %llu 0 0 0 0 0 0\n", name, idle);
-            if (count < 0 || (size_t)count >= length - used)
-                goto invalid;
-            used += count;
-        }
-        int count = snprintf(dynamic + used, length - used,
-                             "btime %lld\n", (long long)start_seconds);
-        if (count < 0 || (size_t)count >= length - used)
-            goto invalid;
-        text = dynamic;
-    }
-    else if (same_file(opened, "/etc/hostname"))
-        text = "opencode\n";
-    else if (same_file(opened, "/etc/hosts"))
-        text = "127.0.0.1 localhost opencode\n::1 localhost ip6-localhost opencode\n";
-    else if (same_file(opened, "/etc/resolv.conf"))
-        text = "nameserver 1.1.1.1\n";
-    else if (same_file(opened, "/etc/machine-id") || same_file(opened, "/var/lib/dbus/machine-id"))
-        text = "00000000000000000000000000000000\n";
-    if (!text) {
-        struct stat file;
-        int ok;
-        if (fstat(opened, &file) || S_ISFIFO(file.st_mode))
-            ok = 0;
-        else if (fs.f_type == PROC_SUPER_MAGIC) {
-            /* Own process directory listings contain namespace-local PIDs
-             * and filenames only. */
-            if (S_ISDIR(file.st_mode))
-                ok = !strcmp(path, "/proc") || own_proc(path, tid) ||
-                     (sscanf(path, "/proc/%d%n", &pid, &offset) == 1 &&
-                      !path[offset] && guarded_process(pid));
-            else
-                ok = sscanf(path, "/proc/%d/%n", &pid, &offset) == 1 && offset &&
-                     (!strcmp(path + offset, "cmdline") ||
-                      !strcmp(path + offset, "environ")) && guarded_process(pid);
-        } else
-            ok = fs.f_type != SYSFS_MAGIC && fs.f_type != CGROUP_SUPER_MAGIC &&
-                 fs.f_type != CGROUP2_SUPER_MAGIC;
-        if (!ok) {
-            close(opened);
+        if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_TRUNC | O_CREAT))) {
             errno = EACCES;
             return -1;
         }
-        return opened;
+        return sealed_memfd(text);
     }
-    close(opened);
-    if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_TRUNC | O_CREAT))) {
-        free(dynamic);
-        errno = EACCES;
-        return -1;
+    if (fs.f_type == PROC_SUPER_MAGIC) {
+        const char *suffix = proc_path_suffix(path, &pid);
+        if (!in_list(path, readable_proc_files, ARRAY_SIZE(readable_proc_files)) &&
+            (!S_ISDIR(file.st_mode) ||
+             (strcmp(path, "/proc") && !is_own_proc(path, tid) &&
+              !(suffix && !*suffix && is_guarded_process(pid)))))
+            goto deny;
+    } else if (is_blocked_fs(fs.f_type)) {
+        goto deny;
     }
-    int result = content_fd(text);
-    free(dynamic);
-    return result;
-invalid:
-    free(dynamic);
+    return opened;
+deny:
     close(opened);
     errno = EACCES;
     return -1;
 }
 
-/* ---- Mediating file opens ---- */
+// ---- Path and open helpers ----
 
-static int caller_path(pid_t tid, char path[4096]) {
+// Replaces /proc/self and /proc/thread-self with real proc paths.
+static int translate_proc_self(pid_t tid, char path[4096]) {
     const char *suffix = NULL;
     char root[80], translated[4096];
     if (!strncmp(path, "/proc/self/", 11) || !strcmp(path, "/proc/self")) {
         suffix = path + 10;
-        snprintf(root, sizeof(root), "/proc/%d", target_group(tid));
+        snprintf(root, sizeof(root), "/proc/%d", thread_group(tid));
     } else if (!strncmp(path, "/proc/thread-self/", 18) || !strcmp(path, "/proc/thread-self")) {
         suffix = path + 17;
-        snprintf(root, sizeof(root), "/proc/%d/task/%d", target_group(tid), tid);
+        snprintf(root, sizeof(root), "/proc/%d/task/%d", thread_group(tid), tid);
     }
     if (!suffix)
         return 0;
@@ -682,42 +472,35 @@ static int caller_path(pid_t tid, char path[4096]) {
     return 0;
 }
 
-static int caller_base(pid_t tid, int dir) {
-    char name[80];
+// Opens the caller's cwd or dirfd for relative path lookups.
+static int open_caller_base(pid_t tid, int dir) {
+    char path[80];
     if (dir == AT_FDCWD)
-        snprintf(name, sizeof(name), "/proc/%d/cwd", tid);
+        snprintf(path, sizeof(path), "/proc/%d/cwd", tid);
     else
-        snprintf(name, sizeof(name), "/proc/%d/fd/%d", tid, dir);
-    return open(name, O_PATH | O_CLOEXEC);
+        snprintf(path, sizeof(path), "/proc/%d/fd/%d", tid, dir);
+    return open(path, O_PATH | O_CLOEXEC);
 }
 
-static int validate_filesystem(const struct seccomp_notif *req) {
-    int fd;
-    if (req->data.nr == (uint32_t)__NR_fstatfs) {
-        if ((int)req->data.args[0] < 0)
-            return EBADF;
-        fd = caller_base(req->pid, (int)req->data.args[0]);
-        if (fd < 0)
-            return EBADF;
-    } else {
-        char path[4096];
-        int error = target_path(req->pid, req->data.args[0], path);
-        if (!error)
-            error = caller_path(req->pid, path);
-        if (error)
-            return error;
-        int base = path[0] == '/' ? AT_FDCWD : caller_base(req->pid, AT_FDCWD);
-        fd = openat(base, path, O_PATH | O_CLOEXEC);
-        error = errno;
-        if (base != AT_FDCWD)
-            close(base);
-        if (fd < 0)
-            return error;
-    }
-    close(fd);
-    return 0;
+// Returns AT_FDCWD for absolute paths, otherwise opens the caller base.
+static int resolve_caller_base(pid_t tid, int dir, int absolute) {
+    return absolute ? AT_FDCWD : open_caller_base(tid, dir);
 }
 
+// Returns the numeric target of /proc/self or /proc/thread-self.
+static int read_self_link(const struct seccomp_notif *req, const char *path,
+                          uint64_t out, uint64_t size) {
+    char result[4096];
+    pid_t group = thread_group(req->pid);
+    int n = !strcmp(path, "/proc/self") ?
+        snprintf(result, sizeof(result), "%d", group) :
+        snprintf(result, sizeof(result), "%d/task/%d", group, req->pid);
+    size_t count = size < (uint64_t)n ? (size_t)size : (size_t)n;
+    int error = write_target_memory(req->pid, out, result, count);
+    return error ? -error : (int)count;
+}
+
+// Handles readlink and readlinkat syscalls for the target process.
 static int emulate_readlink(const struct seccomp_notif *req) {
     int dir = (int)req->data.args[0];
     uint64_t name = req->data.args[1], out = req->data.args[2], size = req->data.args[3];
@@ -732,27 +515,17 @@ static int emulate_readlink(const struct seccomp_notif *req) {
     if (!size)
         return -EINVAL;
     char path[4096], result[4096];
-    int error = target_path(req->pid, name, path);
+    int error = read_target_path(req->pid, name, path);
     if (error)
         return -error;
-    if (!strcmp(path, "/proc/self") || !strcmp(path, "/proc/thread-self")) {
-        int n = !strcmp(path, "/proc/self") ?
-            snprintf(result, sizeof(result), "%d", target_group(req->pid)) :
-            snprintf(result, sizeof(result), "%d/task/%d", target_group(req->pid), req->pid);
-        size_t count = size < (uint64_t)n ? (size_t)size : (size_t)n;
-        error = target_memory(req->pid, out, result, count, 1);
-        return error ? -error : (int)count;
-    }
-    /* Readlink must observe the caller's exe/cwd, not the broker's. */
-    error = caller_path(req->pid, path);
+    if (!strcmp(path, "/proc/self") || !strcmp(path, "/proc/thread-self"))
+        return read_self_link(req, path, out, size);
+    error = translate_proc_self(req->pid, path);
     if (error)
         return -error;
-    int base = AT_FDCWD;
-    if (path[0] != '/') {
-        base = caller_base(req->pid, dir);
-        if (base < 0)
-            return -EBADF;
-    }
+    int base = resolve_caller_base(req->pid, dir, path[0] == '/');
+    if (base < 0 && base != AT_FDCWD)
+        return -EBADF;
     int fd = path[0] ? openat(base, path, O_PATH | O_NOFOLLOW | O_CLOEXEC) : dup(base);
     error = errno;
     if (base != AT_FDCWD)
@@ -762,8 +535,7 @@ static int emulate_readlink(const struct seccomp_notif *req) {
     struct statfs fs;
     struct stat st;
     ssize_t n = -1;
-    if (fstatfs(fd, &fs) || fs.f_type == SYSFS_MAGIC ||
-        fs.f_type == CGROUP_SUPER_MAGIC || fs.f_type == CGROUP2_SUPER_MAGIC)
+    if (fstatfs(fd, &fs) || is_blocked_fs(fs.f_type))
         error = EACCES;
     else if (fstat(fd, &st) || !S_ISLNK(st.st_mode))
         error = EINVAL;
@@ -774,37 +546,40 @@ static int emulate_readlink(const struct seccomp_notif *req) {
     close(fd);
     if (n < 0)
         return -error;
-    error = target_memory(req->pid, out, result, n, 1);
+    error = write_target_memory(req->pid, out, result, (size_t)n);
     return error ? -error : (int)n;
 }
 
-/* Copy arguments, pin the base, open and check the actual file, then inject it.
- * Return zero once ADDFD has replied to the caller, or an errno to send back. */
-static int emulate_open(const struct seccomp_notif *req, int listener) {
+struct open_request {
+    uint64_t path_addr;
+    int dirfd;
+    struct open_how how;
+    int truncate;
+    int requested_nonblock;
+};
+
+// Reads open/openat/openat2/creat arguments into one open_request.
+static int decode_open_request(const struct seccomp_notif *req, struct open_request *out) {
     uint64_t ptr = req->data.args[1];
     int dir = (int)req->data.args[0];
     struct open_how how = {.flags = (unsigned int)req->data.args[2],
                            .mode = (mode_t)req->data.args[3]};
 #ifdef __NR_open
     if (req->data.nr == (uint32_t)__NR_open) {
-        ptr = req->data.args[0];
-        dir = AT_FDCWD;
-        how.flags = (unsigned int)req->data.args[1];
-        how.mode = (mode_t)req->data.args[2];
+        ptr = req->data.args[0]; dir = AT_FDCWD;
+        how.flags = (unsigned int)req->data.args[1]; how.mode = (mode_t)req->data.args[2];
     }
 #endif
 #ifdef __NR_creat
     if (req->data.nr == (uint32_t)__NR_creat) {
-        ptr = req->data.args[0];
-        dir = AT_FDCWD;
-        how.flags = O_CREAT | O_WRONLY | O_TRUNC;
-        how.mode = (mode_t)req->data.args[1];
+        ptr = req->data.args[0]; dir = AT_FDCWD;
+        how.flags = O_CREAT | O_WRONLY | O_TRUNC; how.mode = (mode_t)req->data.args[1];
     }
 #endif
     if (req->data.nr == (uint32_t)__NR_openat2) {
         if (req->data.args[3] != sizeof(how))
             return EINVAL;
-        int error = target_memory(req->pid, req->data.args[2], &how, sizeof(how), 0);
+        int error = read_target_memory(req->pid, req->data.args[2], &how, sizeof(how));
         if (error)
             return error;
     } else {
@@ -812,130 +587,317 @@ static int emulate_open(const struct seccomp_notif *req, int listener) {
         if (!(how.flags & O_CREAT) && (how.flags & O_TMPFILE) != O_TMPFILE)
             how.mode = 0;
     }
-    /* ADDFD cannot transfer O_PATH; pointer-based flags cannot safely CONTINUE.
-     * Let callers fall back to open/openat for metadata-only handles. */
-    if (how.flags & O_PATH)
+    out->path_addr = ptr;
+    out->dirfd = dir;
+    out->how = how;
+    return 0;
+}
+
+// Validates the request, reads its path, and gets the umask.
+static int prepare_open_request(const struct seccomp_notif *req, int listener,
+                                struct open_request *open, char path[4096], int *mask) {
+    int error = decode_open_request(req, open);
+    if (error)
+        return error;
+    if (open->how.flags & O_PATH)
         return ENOSYS;
-    int requested_nonblock = !!(how.flags & O_NONBLOCK);
-    char path[4096];
-    int err = target_path(req->pid, ptr, path);
-    if (err)
-        return err;
-    if (!valid(listener, req->id))
+    open->requested_nonblock = !!(open->how.flags & O_NONBLOCK);
+    error = read_target_path(req->pid, open->path_addr, path);
+    if (error)
+        return error;
+    if (!valid_request(listener, req->id))
         return ESRCH;
-    /* /proc/self is relative to the notifying process, not this supervisor. */
-    if (!(how.resolve & RESOLVE_IN_ROOT) && (err = caller_path(req->pid, path)))
-        return err;
-    int mask = 077;
-    if ((how.flags & O_CREAT) || (how.flags & O_TMPFILE) == O_TMPFILE) {
-        mask = proc_number(req->pid, "Umask:", 8);
-        if (mask < 0)
+    if (!(open->how.resolve & RESOLVE_IN_ROOT) &&
+        (error = translate_proc_self(req->pid, path)))
+        return error;
+    *mask = 077;
+    if ((open->how.flags & O_CREAT) || (open->how.flags & O_TMPFILE) == O_TMPFILE) {
+        *mask = proc_status_int(req->pid, "Umask:", 8);
+        if (*mask < 0)
             return EACCES;
     }
-    int base = AT_FDCWD;
-    /* IN_ROOT uses dirfd even for absolute paths. Pin it before resolving. */
-    if (path[0] != '/' || (how.resolve & RESOLVE_IN_ROOT)) {
-        base = caller_base(req->pid, dir);
-        if (base < 0)
-            return EBADF;
+    return 0;
+}
+
+// Opens the requested path and checks it with decide_open.
+static int open_request_file(const struct seccomp_notif *req, struct open_request *open,
+                             const char *path, int mask) {
+    struct open_how *how = &open->how;
+    int base = resolve_caller_base(req->pid, open->dirfd,
+                                   path[0] == '/' && !(how->resolve & RESOLVE_IN_ROOT));
+    if (base < 0 && base != AT_FDCWD) {
+        errno = EBADF;
+        return -1;
     }
-    /* No proc magic-link shortcuts, and no FIFO may stall the broker. */
-    /* The one magic link allowed is the caller's own executable, needed for
-     * executable hashing. Pin its proc directory before following it. Never
-     * permit fd/root/cwd links or relax explicit caller resolution flags. */
     char basepath[4096];
-    int own_exe = base != AT_FDCWD && !strcmp(path, "exe") &&
-        fd_path(base, basepath) && own_proc(basepath, req->pid) &&
-        !strchr(basepath + 6, '/') && !how.resolve &&
-        !(how.flags & (O_NOFOLLOW | O_CREAT | O_TRUNC)) &&
-        (how.flags & O_ACCMODE) == O_RDONLY;
+    int own_exe_flags = !how->resolve &&
+        !(how->flags & (O_NOFOLLOW | O_CREAT | O_TRUNC)) &&
+        (how->flags & O_ACCMODE) == O_RDONLY;
+    int own_exe = own_exe_flags &&
+        ((base != AT_FDCWD && !strcmp(path, "exe") &&
+          read_fd_path(base, basepath) && is_own_proc(basepath, req->pid) &&
+          !strchr(basepath + 6, '/')) ||
+         (path[0] == '/' && is_own_exe_path(path, req->pid)));
     if (!own_exe)
-        how.resolve |= RESOLVE_NO_MAGICLINKS;
-    how.flags |= O_NONBLOCK;
-    int truncate = !!(how.flags & O_TRUNC);
-    how.flags &= ~O_TRUNC;
+        how->resolve |= RESOLVE_NO_MAGICLINKS;
+    how->flags |= O_NONBLOCK;
+    open->truncate = !!(how->flags & O_TRUNC);
+    how->flags &= ~O_TRUNC;
     umask(mask);
-    int opened = syscall(SYS_openat2, base, path, &how, sizeof(how));
-    err = errno;
+    int opened = syscall(SYS_openat2, base, path, how, sizeof(*how));
+    int error = errno;
     umask(077);
     if (base != AT_FDCWD)
         close(base);
-    if (opened < 0)
-        return err;
-    opened = decide_open(opened, how.flags | (truncate ? O_TRUNC : 0), req->pid);
-    if (opened < 0)
-        return errno;
-    err = EACCES;
-    if (!valid(listener, req->id))
-        goto done;
-    if (truncate && (how.flags & O_ACCMODE) != O_RDONLY) {
-        /* O_TRUNC is ignored for FIFOs and terminal devices, and device
-         * nodes must not be truncated just because the caller passed it. */
-        struct stat st;
-        if (fstat(opened, &st)) {
-            err = errno;
-            goto done;
-        }
-        if (S_ISREG(st.st_mode) && ftruncate(opened, 0)) {
-            err = errno;
-            goto done;
-        }
+    if (opened < 0) {
+        errno = error;
+        return -1;
     }
-    if (!requested_nonblock) {
+    return decide_open(opened, how->flags | (open->truncate ? O_TRUNC : 0), req->pid);
+}
+
+// Applies truncate/nonblock flags and sends the fd to the caller.
+static int finish_open(const struct seccomp_notif *req, int listener, int opened,
+                       const struct open_request *open) {
+    if (!valid_request(listener, req->id))
+        return EACCES;
+    if (open->truncate && (open->how.flags & O_ACCMODE) != O_RDONLY) {
+        struct stat st;
+        if (fstat(opened, &st))
+            return errno;
+        if (S_ISREG(st.st_mode) && ftruncate(opened, 0))
+            return errno;
+    }
+    if (!open->requested_nonblock) {
         int flags = fcntl(opened, F_GETFL);
-        if (flags < 0 || fcntl(opened, F_SETFL, flags & ~O_NONBLOCK)) {
-            err = errno;
-            goto done;
-        }
+        if (flags < 0 || fcntl(opened, F_SETFL, flags & ~O_NONBLOCK))
+            return errno;
     }
     struct seccomp_notif_addfd add = {
         .id = req->id,
         .flags = SECCOMP_ADDFD_FLAG_SEND,
         .srcfd = opened,
-        .newfd_flags = how.flags & O_CLOEXEC,
+        .newfd_flags = open->how.flags & O_CLOEXEC,
     };
-    err = ioctl(listener, SECCOMP_IOCTL_NOTIF_ADDFD, &add) < 0 ? errno : 0;
-done:
-    close(opened);
-    return err;
+    return ioctl(listener, SECCOMP_IOCTL_NOTIF_ADDFD, &add) < 0 ? errno : 0;
 }
 
-/* ---- Start the command and handle its requests ---- */
-
-static volatile sig_atomic_t finished;
-static void child_done(int sig) {
-    (void)sig;
-    finished = 1;
-}
-static void forward_signal(int sig) {
-    if (target_pid > 0)
-        kill(target_pid, sig);
-}
-
-static void log_blocked(const struct seccomp_notif *req, int error) {
-    if (block_log < 0 || (error != EACCES && error != EPERM && error != ELOOP))
-        return;
-    const char *call = req->data.nr == (uint32_t)__NR_open ? "open" :
-                       req->data.nr == (uint32_t)__NR_openat ? "openat" : "openat2";
+// Handles open/openat/openat2/creat syscalls for the target process.
+static int emulate_open(const struct seccomp_notif *req, int listener) {
+    struct open_request open;
     char path[4096];
-    uint64_t address = req->data.args[req->data.nr == (uint32_t)__NR_open ? 0 : 1];
-    if (target_path(req->pid, address, path))
-        strcpy(path, "<unreadable>");
-    for (char *p = path; *p; p++)
-        if ((unsigned char)*p < 32 || (unsigned char)*p == 127)
-            *p = '?';
-    time_t now = time(NULL);
-    struct tm tm;
-    char stamp[32];
-    gmtime_r(&now, &tm);
-    strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", &tm);
-    dprintf(block_log, "%s: Blocked:%s %s %s\n", stamp, path, call, strerror(error));
+    int mask;
+    int error = prepare_open_request(req, listener, &open, path, &mask);
+    if (error)
+        return error;
+    int opened = open_request_file(req, &open, path, mask);
+    if (opened < 0)
+        return errno;
+    error = finish_open(req, listener, opened, &open);
+    close(opened);
+    return error;
 }
+
+// ---- Syscall handlers ----
+
+static int handle_readlink(const struct seccomp_notif *req,
+                           struct seccomp_notif_resp *resp, int listener) {
+    (void)listener;
+    int result = emulate_readlink(req);
+    resp->error = result < 0 ? result : 0;
+    resp->val = result < 0 ? 0 : result;
+    return 0;
+}
+
+static int handle_uname(const struct seccomp_notif *req,
+                        struct seccomp_notif_resp *resp, int listener) {
+    (void)listener;
+    resp->error = -write_target_memory(req->pid, req->data.args[0],
+                                       &sandbox_uname, sizeof(sandbox_uname));
+    return 0;
+}
+
+static int handle_sched_getaffinity(const struct seccomp_notif *req,
+                                    struct seccomp_notif_resp *resp, int listener) {
+    (void)listener;
+    int pid = (int)req->data.args[0];
+    int error = pid < 0 ? ESRCH : 0;
+    if (!error && pid != 0 && pid != (int)req->pid &&
+        thread_group(pid) != thread_group(req->pid) && !is_guarded_process(pid))
+        error = kill(pid, 0) < 0 && errno == ESRCH ? ESRCH : EPERM;
+    if (!error && req->data.args[1] < allowed_cpus_size)
+        error = EINVAL;
+    if (!error)
+        error = write_target_memory(req->pid, req->data.args[2],
+                                    &allowed_cpus, allowed_cpus_size);
+    resp->error = -error;
+    if (!error)
+        resp->val = allowed_cpus_size;
+    return 0;
+}
+
+static int handle_open(const struct seccomp_notif *req,
+                       struct seccomp_notif_resp *resp, int listener) {
+    int error = emulate_open(req, listener);
+    if (!error)
+        return 1;
+    resp->error = -error;
+    return 0;
+}
+
+struct syscall_handler {
+    long nr;
+    int (*handle)(const struct seccomp_notif *, struct seccomp_notif_resp *, int);
+};
+
+static const struct syscall_handler syscall_handlers[] = {
+#ifdef __NR_readlink
+    {__NR_readlink, handle_readlink},
+#endif
+    {__NR_readlinkat, handle_readlink},
+    {__NR_uname, handle_uname},
+    {__NR_sched_getaffinity, handle_sched_getaffinity},
+#ifdef __NR_open
+    {__NR_open, handle_open},
+#endif
+#ifdef __NR_creat
+    {__NR_creat, handle_open},
+#endif
+    {__NR_openat, handle_open},
+    {__NR_openat2, handle_open},
+};
+
+static const struct syscall_handler *find_handler(long nr) {
+    for (size_t i = 0; i < ARRAY_SIZE(syscall_handlers); i++)
+        if (syscall_handlers[i].nr == nr)
+            return &syscall_handlers[i];
+    return NULL;
+}
+
+// ---- Supervisor loop ----
+
+static void child_exit_signal(int sig) {
+    (void)sig;
+    child_exited = 1;
+}
+
+static void forward_signal(int sig) {
+    if (child_pid > 0)
+        kill(child_pid, sig);
+}
+
+static void stop_child(pid_t child, int *status) {
+    kill(child, SIGKILL);
+    waitpid(child, status, 0);
+}
+
+// Reaps finished children and reports when the main child exited.
+static int reap_children(pid_t child, int *status) {
+    pid_t reaped;
+    while ((reaped = waitpid(-1, status, WNOHANG)) > 0 && reaped != child);
+    return reaped == child;
+}
+
+// Sends a seccomp reply if the request is still valid.
+static void send_response(int listener, uint64_t id,
+                          const struct seccomp_notif_resp *resp) {
+    if (!valid_request(listener, id))
+        return;
+    if (ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, resp) && errno != ENOENT)
+        fprintf(stderr, "guard: reply failed: %s\n", strerror(errno));
+}
+
+// Finds and runs the handler for a seccomp notification.
+static void handle_notification(const struct seccomp_notif *req,
+                                struct seccomp_notif_resp *resp, int listener) {
+    const struct syscall_handler *handler = find_handler(req->data.nr);
+    if (!handler) {
+        resp->error = -ENOSYS;
+        send_response(listener, req->id, resp);
+        return;
+    }
+    if (!handler->handle(req, resp, listener))
+        send_response(listener, req->id, resp);
+}
+
+// Installs the filter, sends the listener, and execs the command.
+static void run_child(char **argv, int sync_fd, pid_t supervisor) {
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != supervisor)
+        _exit(125);
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+        _exit(125);
+    struct sock_fprog program = {.len = filter_len, .filter = filter};
+    int listener = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+                           SECCOMP_FILTER_FLAG_NEW_LISTENER, &program);
+    if (listener < 0) {
+        perror("guard: cannot install filter");
+        _exit(125);
+    }
+    fcntl(listener, F_SETFD, FD_CLOEXEC);
+    if (write(sync_fd, &listener, sizeof(listener)) != sizeof(listener))
+        _exit(125);
+    execvp(argv[1], &argv[1]);
+    perror("guard: exec");
+    _exit(127);
+}
+
+static int receive_listener(int fd) {
+    int listener = -1;
+    if (read(fd, &listener, sizeof(listener)) != sizeof(listener) || listener < 0)
+        return -1;
+    return listener;
+}
+
+// Handles seccomp notifications until the child exits.
+static int supervise(pid_t child, int listener, const struct seccomp_notif_sizes *sizes) {
+    struct seccomp_notif *req = calloc(1, sizes->seccomp_notif);
+    struct seccomp_notif_resp *resp = calloc(1, sizes->seccomp_notif_resp);
+    if (!req || !resp) {
+        close(listener);
+        stop_child(child, NULL);
+        free(req);
+        free(resp);
+        return 1;
+    }
+    int status = 0;
+    for (;;) {
+        if (child_exited) {
+            child_exited = 0;
+            if (reap_children(child, &status))
+                break;
+        }
+        struct pollfd pending = {.fd = listener, .events = POLLIN};
+        int ready = poll(&pending, 1, 200);
+        if (ready < 0 && errno != EINTR) {
+            stop_child(child, &status);
+            break;
+        }
+        if (ready <= 0 || !(pending.revents & POLLIN))
+            continue;
+        memset(req, 0, sizes->seccomp_notif);
+        if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, req)) {
+            if (errno == EINTR || errno == ENOENT)
+                continue;
+            perror("guard: receive");
+            stop_child(child, &status);
+            break;
+        }
+        memset(resp, 0, sizes->seccomp_notif_resp);
+        resp->id = req->id;
+        if (!valid_request(listener, req->id))
+            continue;
+        handle_notification(req, resp, listener);
+    }
+    close(listener);
+    free(req);
+    free(resp);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+// ---- Main entry ----
 
 int main(int argc, char **argv) {
-    const char *sandbox = getenv("OPENCODE_SANDBOX");
-    if (strcmp(argv[0], "/opt/opencode-sandbox/guard") ||
-        !sandbox || strcmp(sandbox, "1")) {
+    if (strcmp(argv[0], "/opt/opencode-sandbox/guard")) {
         fprintf(stderr, "guard: run through opencode-sandbox\n");
         return 1;
     }
@@ -944,223 +906,45 @@ int main(int argc, char **argv) {
         fprintf(stderr, "guard: missing command placeholder\n");
         return 1;
     }
-    if (available_resources()) {
-        fprintf(stderr, "guard: cannot determine available resources\n");
+    if (setup_cpuinfo()) {
+        fprintf(stderr, "guard: cannot determine CPU resources\n");
         return 1;
     }
-    if (parse_memory_limit()) {
-        fprintf(stderr, "guard: invalid OPENCODE_GUARD_MEMORY\n");
-        return 1;
-    }
-    parse_offline();
-    fixed_sysinfo.totalram = fixed_sysinfo.freeram = memory_bytes;
-    fixed_sysinfo.procs = 1;
-    fixed_sysinfo.mem_unit = 1;
-    start_ticks = clock_ticks();
-    start_seconds = time(NULL);
-    const char *log_path = getenv("OPENCODE_GUARD_LOG");
-    if (log_path && *log_path) {
-        block_log = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (block_log < 0) {
-            perror("guard: open block log");
-            return 1;
-        }
-    }
+    setup_resolv_conf();
     struct seccomp_notif_sizes sizes;
     if (syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &sizes)) {
         perror("guard: seccomp notifications required");
         return 1;
     }
-    struct seccomp_notif *req = calloc(1, sizes.seccomp_notif);
-    struct seccomp_notif_resp *resp = calloc(1, sizes.seccomp_notif_resp);
-    if (!req || !resp)
+    int sync[2];
+    if (pipe2(sync, O_CLOEXEC))
         return 1;
-    int sock[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sock))
-        return 1;
-    /* Both sides inherit the message layout for the one listener transfer. */
-    char data = 0, control[CMSG_SPACE(sizeof(int))] = {0};
-    struct iovec iov = {&data, 1};
-    struct msghdr msg = {.msg_iov = &iov,
-                         .msg_iovlen = 1,
-                         .msg_control = control,
-                         .msg_controllen = sizeof(control)};
-    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-    struct sigaction action = {.sa_handler = child_done};
+    struct sigaction action = {.sa_handler = child_exit_signal};
     sigemptyset(&action.sa_mask);
     sigaction(SIGCHLD, &action, NULL);
-    /* Append the connection rules to the static filter when offline. */
-    size_t filter_length = sizeof(filter) / sizeof(filter[0]);
-    struct sock_filter *active_filter = (struct sock_filter *)filter;
-    if (offline) {
-        const struct sock_filter rules[] = {
-            BROKER_SYSCALL(connect),
-            BROKER_SYSCALL(sendto),
-            BROKER_SYSCALL(sendmsg),
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        };
-        memcpy(offline_filter, filter, (filter_length - 1) * sizeof(*filter));
-        memcpy(offline_filter + filter_length - 1, rules, sizeof(rules));
-        active_filter = offline_filter;
-        filter_length += sizeof(rules) / sizeof(*rules);
-    }
-    /* Adopt detached Wine servers even when Docker's init is PID 1. */
+    build_filter();
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
         perror("guard: subreaper");
         return 1;
     }
-    pid_t supervisor = getpid(), child = fork();
+    pid_t supervisor = getpid();
+    pid_t child = syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
     if (child < 0)
         return 1;
-    if (!child) {
-        /* The child installs the filter, then starts OpenCode. */
-        close(sock[0]);
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != supervisor)
-            _exit(125);
-        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
-            _exit(125);
-        struct sock_fprog program = {.len = filter_length,
-                                     .filter = active_filter};
-        int listener = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
-                               SECCOMP_FILTER_FLAG_NEW_LISTENER, &program);
-        if (listener < 0) {
-            perror("guard: cannot install filter");
-            _exit(125);
-        }
-        c->cmsg_level = SOL_SOCKET;
-        c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &listener, sizeof(listener));
-        if (sendmsg(sock[1], &msg, 0) != 1)
-            _exit(125);
-        close(listener);
-        close(sock[1]);
-        execvp("opencode", &argv[1]);
-        perror("guard: exec");
-        _exit(127);
-    }
-    close(sock[1]);
-    target_pid = child;
+    if (!child)
+        run_child(argv, sync[1], supervisor);
+    child_pid = child;
     action.sa_handler = forward_signal;
     const int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGWINCH};
-    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); i++)
+    for (size_t i = 0; i < ARRAY_SIZE(signals); i++)
         sigaction(signals[i], &action, NULL);
-    int listener = -1;
-    if (recvmsg(sock[0], &msg, MSG_CMSG_CLOEXEC) == 1 &&
-        msg.msg_controllen >= CMSG_LEN(sizeof(int)) &&
-        c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
-        c->cmsg_len == CMSG_LEN(sizeof(int)))
-        memcpy(&listener, CMSG_DATA(c), sizeof(listener));
-    close(sock[0]);
+    int listener = receive_listener(sync[0]);
+    close(sync[0]);
+    close(sync[1]);
     if (listener < 0) {
-        kill(child, SIGKILL);
-        waitpid(child, NULL, 0);
+        stop_child(child, NULL);
         fprintf(stderr, "guard: startup failed\n");
         return 125;
     }
-    struct timespec boot_time;
-    clock_gettime(CLOCK_MONOTONIC, &boot_time);
-    int status = 0;
-    for (;;) {
-        if (finished) {
-            finished = 0;
-            pid_t reaped;
-            while ((reaped = waitpid(-1, &status, WNOHANG)) > 0)
-                if (reaped == child)
-                    break;
-            if (reaped == child)
-                break;
-        }
-        struct pollfd pending = {.fd = listener, .events = POLLIN};
-        int ready = poll(&pending, 1, 200);
-        if (ready < 0 && errno != EINTR) {
-            kill(child, SIGKILL);
-            waitpid(child, &status, 0);
-            break;
-        }
-        if (ready <= 0 || !(pending.revents & POLLIN))
-            continue;
-        /* Clear old data before reading the next request. */
-        memset(req, 0, sizes.seccomp_notif);
-        if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, req)) {
-            if (errno == EINTR || errno == ENOENT)
-                continue;
-            perror("guard: receive");
-            kill(child, SIGKILL);
-            waitpid(child, &status, 0);
-            break;
-        }
-        memset(resp, 0, sizes.seccomp_notif_resp);
-        resp->id = req->id;
-        if (!valid(listener, req->id))
-            continue;
-        if (req->data.nr == (uint32_t)__NR_readlinkat
-#ifdef __NR_readlink
-            || req->data.nr == (uint32_t)__NR_readlink
-#endif
-        ) {
-            int result = emulate_readlink(req);
-            if (result < 0)
-                resp->error = result;
-            else
-                resp->val = result;
-        } else if (req->data.nr == (uint32_t)__NR_uname) {
-            resp->error = -target_memory(req->pid, req->data.args[0],
-                                         &fixed_uname, sizeof(fixed_uname), 1);
-        } else if (req->data.nr == (uint32_t)__NR_sysinfo) {
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            struct sysinfo info = fixed_sysinfo;
-            info.uptime = now.tv_sec - boot_time.tv_sec;
-            resp->error = -target_memory(req->pid, req->data.args[0], &info, sizeof(info), 1);
-        } else if (req->data.nr == (uint32_t)__NR_sched_getaffinity) {
-            /* The ABI returns the kernel mask size, not the supplied size. */
-            resp->error = req->data.args[1] < cpu_mask_size ? -EINVAL :
-                -target_memory(req->pid, req->data.args[2], &cpu_mask, cpu_mask_size, 1);
-            if (!resp->error)
-                resp->val = cpu_mask_size;
-        } else if (req->data.nr == (uint32_t)__NR_getcpu) {
-            unsigned zero = 0;
-            for (int i = 0; i < 2 && !resp->error; i++)
-                if (req->data.args[i])
-                    resp->error = -target_memory(req->pid, req->data.args[i],
-                                                 &zero, sizeof(zero), 1);
-        } else if (req->data.nr == (uint32_t)__NR_times) {
-            struct tms info = {0};
-            if (req->data.args[0])
-                resp->error = -target_memory(req->pid, req->data.args[0], &info, sizeof(info), 1);
-            resp->val = clock_ticks() - start_ticks;
-        } else if (req->data.nr == (uint32_t)__NR_connect ||
-                   req->data.nr == (uint32_t)__NR_sendto) {
-            uint64_t index = req->data.nr == (uint32_t)__NR_connect ? 1 : 4;
-            resp->error = -check_offline_address(req->pid, req->data.args[index],
-                                                 req->data.args[index + 1]);
-        } else if (req->data.nr == (uint32_t)__NR_sendmsg) {
-            struct msghdr header;
-            resp->error = target_memory(req->pid, req->data.args[1], &header,
-                                        sizeof(header), 0)
-                             ? 0
-                             : -check_offline_address(req->pid,
-                                                      (uint64_t)(uintptr_t)header.msg_name,
-                                                      header.msg_namelen);
-        } else if (req->data.nr == (uint32_t)__NR_statfs ||
-                   req->data.nr == (uint32_t)__NR_fstatfs) {
-            int error = validate_filesystem(req);
-            resp->error = error ? -error
-                                : -target_memory(req->pid, req->data.args[1],
-                                                 &fixed_volume, sizeof(fixed_volume), 1);
-        } else {
-            resp->error = -emulate_open(req, listener);
-            if (!resp->error)
-                continue;
-            log_blocked(req, -resp->error);
-        }
-        if (valid(listener, req->id) &&
-            ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, resp) && errno != ENOENT)
-            fprintf(stderr, "guard: reply failed: %s\n", strerror(errno));
-    }
-    close(listener);
-    free(req);
-    free(resp);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    return supervise(child, listener, &sizes);
 }

@@ -85,7 +85,7 @@ opencode-sandbox --opencode-model=some-model
 | `--local-login` | Keep logins per project instead of sharing them<br>Default: Shared |
 | `--no-pull` | Use the cached image<br>Default: Pull always |
 | `--no-network` | Request no network<br>Default: Runtime default |
-| `--offline` | Block internet except loopback, private and link-local ranges<br>Default: On demand<br>↳ Requires the guard |
+| `--offline[=NETWORK]` | Use an internal container network with no external route<br>Default: Off<br>↳ Requires the guard; overrides network options<br>↳ Uses `opencode-sandbox-internal` by default, auto-created if missing; named networks must already exist and be internal |
 | `--no-guard` | Disable the guard<br>Default: Guard enabled unless using gVisor |
 | `--runtime=docker` / `--runtime=podman` | Select the runtime<br>Default: Automatic<br>↳ Rootless: Podman → Docker<br>↳ Rootful: Docker + gVisor → Podman → Docker |
 | `--guard=PATH` | Select the guard; empty uses automatic discovery<br>Default: Automatic discovery |
@@ -132,7 +132,7 @@ opencode-sandbox --opencode-model=some-model
 - Session data: `.opencode-sandbox/`, mounted at `/root/.local/share/opencode`
 - Config: `$HOME/.config/opencode`, read-only unless `--edit-config` is given
 - Requested limits: `4g` RAM, 2 CPUs, 1024 processes
-- DNS: `1.1.1.1`
+- DNS: `1.1.1.1` (offline uses the runtime's internal resolver)
 
 ```sh
 opencode-sandbox --container-memory=8g --container-cpus=4
@@ -151,8 +151,8 @@ The launcher restricts container privileges, separates IPC and cgroup namespaces
 disables core dumps, and hides hardware information under `/sys`.
 
 The guard blocks sensitive system files and system calls. It reports sandbox
-identity, process records, CPU information and filesystem capacity instead of
-the host's, while allowing basic file information checks.
+identity, CPU, and resolver information instead of the host's, while allowing
+basic file information checks.
 
 ## SECURITY MATRIX — CONTAINERIZER COMPARISON
 
@@ -169,20 +169,20 @@ the host's, while allowing basic file information checks.
 | `/proc/self/mountinfo`<br>Mount layout | Denied (guard) | Denied (guard) | Synthetic (runsc) |
 | `/proc/version`<br>Kernel build information | Denied (guard) | Denied (guard) | Synthetic (runsc) |
 | `/proc/sys/kernel/random/boot_id`<br>Host boot identifier | Denied (guard) | Denied (guard) | Synthetic (runsc) |
-| `/proc/uptime`<br>System uptime | Denied (guard) | Denied (guard) | Synthetic (runsc) |
-| `/proc/stat`<br>Boot time and CPU counters | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |
+| `/proc/uptime`<br>System uptime | Host** | Host** | Synthetic (runsc) |
+| `/proc/stat`<br>Boot time and CPU counters | Host** | Host** | Synthetic (runsc) |
 | `/proc/cpuinfo`<br>CPU model and features | Synthetic (guard) | Synthetic (guard) | Partial (runsc)\* |
-| `/proc/meminfo`<br>Memory budget and swap | Synthetic (guard) | Blocked (mask) | Partial (runsc)\* |
-| `/proc/self/stat`, process records<br>Start time, CPU number, kernel fields | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |
-| `/etc/hostname`, `/etc/hosts`, `/etc/resolv.conf`, machine ID<br>Host identity | Synthetic (guard) | Synthetic (guard) | Partial (runsc) |
+| `/proc/meminfo`<br>Memory budget and swap | Host** | Host** | Partial (runsc)\* |
+| `/proc/self/stat`, process records<br>Start time, CPU number, kernel fields | Host** | Host** | Synthetic (runsc) |
+| `/etc/resolv.conf`<br>Host resolver details | Synthetic (guard) | Synthetic (guard) | Partial (runsc) |
 | Sysfs and cgroup symlink targets<br>Device and cgroup paths | Denied (guard) | Denied (guard) | Blocked (tmpfs) |
 | `uname`<br>Kernel identity | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |
-| `sysinfo`<br>Memory capacity and uptime | Synthetic (guard) | Synthetic (guard) | Partial (runsc)\* |
-| `sched_getaffinity`<br>Available CPUs | Synthetic (guard) | Synthetic (guard) | Exposed |
-| `statfs`/`fstatfs`<br>Filesystem capacity and type | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |
-| `times`<br>Elapsed clock | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |
-| `CPUID`<br>CPU model, vendor, features | Exposed | Exposed | Exposed |
-| vDSO clocks, `sched_getcpu`<br>Host uptime and CPU number | Exposed | Exposed | Exposed |
+| `sysinfo`<br>Memory capacity and uptime | Host** | Host** | Partial (runsc)\* |
+| `sched_getaffinity`<br>Available CPUs | Synthetic (guard) | Synthetic (guard) | Host** |
+| `statfs`/`fstatfs`<br>Filesystem capacity and type | Host** | Host** | Synthetic (runsc) |
+| `times`<br>Elapsed clock | Host** | Host** | Synthetic (runsc) |
+| `CPUID`<br>CPU model, vendor, features | Host** | Host** | Host** |
+| vDSO clocks, `sched_getcpu`<br>Host uptime and CPU number | Host** | Host** | Host** |
 
 \* **gVisor notes (runsc, Systrap):**
 - `/proc/cpuinfo`
@@ -197,13 +197,15 @@ the host's, while allowing basic file information checks.
 - `/proc/sys/kernel/random/boot_id`
   - **Synthetic:** Fresh random value per sandbox; differs between runs and never matches the host
 
+\*\* **Host values:** Not meaningful leaks; allowed for tool compatibility in the sandbox.
+
 ### Limitations
 
 Container isolation is not hardware anonymity or a guarantee against escapes.
 
 - **Shared files:** The agent can access the directory where you run the sandbox
   and its session data. Common OpenCode config is read-only unless you use `--edit-config`
-- **Networking:** The network is reachable and your public IP is visible unless you use `--no-network`
+- **Networking:** The network is reachable and your public IP is visible unless you use `--offline` (internal network only) or `--no-network`
 - **Container options:** Direct `--container-` options can weaken or override sandbox protections
 
 ## DEVELOPMENT

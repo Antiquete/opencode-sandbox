@@ -141,11 +141,15 @@ OPENCODE_OPTS=()
 
 CONFIG_MODE="readonly"
 SHARED_LOGIN=1
-MEM_LIMIT=
-CPUS_LIMIT=
+MEM_LIMIT=4g
+CPUS_LIMIT=2
 PIDS_LIMIT=1024
 DNS_OPTS=(--dns 1.1.1.1)
+DNS_SERVERS=(1.1.1.1)
+DNS_CUSTOM=0
 NETWORK=default
+OFFLINE_NETWORK=opencode-sandbox-internal
+OFFLINE_NETWORK_SET=0
 OFFLINE=0
 
 while [ "$#" -gt 0 ]; do
@@ -176,6 +180,16 @@ while [ "$#" -gt 0 ]; do
 		OFFLINE=1
 		shift
 		;;
+	--offline=*)
+		OFFLINE=1
+		OFFLINE_NETWORK="${1#*=}"
+		OFFLINE_NETWORK_SET=1
+		[[ -n $OFFLINE_NETWORK ]] || {
+			echo "Error: --offline requires a network name." >&2
+			exit 1
+		}
+		shift
+		;;
 	--local-login)
 		SHARED_LOGIN=0
 		shift
@@ -197,7 +211,14 @@ while [ "$#" -gt 0 ]; do
 		--container-memory=*) MEM_LIMIT="${1#*=}" ;;
 		--container-cpus=*) CPUS_LIMIT="${1#*=}" ;;
 		--container-pids-limit=*) PIDS_LIMIT="${1#*=}" ;;
-		--container-dns=*) DNS_OPTS=() ;;
+		--container-dns=*)
+			if [[ $DNS_CUSTOM == 0 ]]; then
+				DNS_SERVERS=()
+				DNS_CUSTOM=1
+			fi
+			DNS_SERVERS+=("${1#*=}")
+			DNS_OPTS=()
+			;;
 		--container-network=*) NETWORK="${1#*=}" ;;
 		esac
 		shift
@@ -342,10 +363,36 @@ if [[ $GUARD == 1 ]]; then
 	resolve GUARD_BIN "$GUARD_BIN"
 fi
 
-# Offline filtering runs inside the guard
+# Offline mode requires the guard
 if [[ $OFFLINE == 1 && $GUARD != 1 ]]; then
 	echo "Error: --offline mode is only supported with guard." >&2
 	exit 1
+fi
+
+# Offline mode uses an internal network with no external route.
+if [[ $OFFLINE == 1 ]]; then
+	case "$OFFLINE_NETWORK" in
+	host | container:* | ns:*)
+		echo "Error: --offline cannot use network '$OFFLINE_NETWORK'." >&2
+		exit 1
+		;;
+	esac
+	if [[ $OFFLINE_NETWORK_SET == 0 ]]; then
+		if ! "$CONTAINERIZER" network inspect "$OFFLINE_NETWORK" >/dev/null 2>&1; then
+			"$CONTAINERIZER" network create --internal "$OFFLINE_NETWORK" >/dev/null || {
+				echo "Error: cannot create internal network '$OFFLINE_NETWORK'." >&2
+				exit 1
+			}
+		elif [[ $("$CONTAINERIZER" network inspect --format '{{.Internal}}' "$OFFLINE_NETWORK" 2>/dev/null) != true ]]; then
+			echo "Error: --offline requires an internal network; '$OFFLINE_NETWORK' is not internal." >&2
+			exit 1
+		fi
+	elif [[ $("$CONTAINERIZER" network inspect --format '{{.Internal}}' "$OFFLINE_NETWORK" 2>/dev/null) != true ]]; then
+		echo "Error: --offline network '$OFFLINE_NETWORK' is missing or not internal." >&2
+		exit 1
+	fi
+	NETWORK=$OFFLINE_NETWORK
+	CONTAINER_OPTS+=(--network "$NETWORK")
 fi
 # --------------------------------------------------------------------------
 
@@ -387,12 +434,17 @@ if [[ $CONTAINERIZER == docker ]]; then
 # Podman
 elif [[ $CONTAINERIZER == podman ]]; then
 	# Podman rejects DNS configuration with no network.
-	[[ $NETWORK != none ]] || DNS_OPTS=()
+	if [[ $NETWORK == none ]]; then
+		DNS_OPTS=()
+		DNS_SERVERS=()
+	fi
 	# Security Options
 	SEC_OPTS=(--cap-drop ALL --security-opt no-new-privileges)
 	SEC_OPTS+=(--security-opt mask=/proc/cmdline)
-	SEC_OPTS+=(--security-opt mask=/proc/cpuinfo)
-	SEC_OPTS+=(--security-opt mask=/proc/meminfo)
+	if [[ $GUARD == 0 ]]; then
+		SEC_OPTS+=(--security-opt mask=/proc/cpuinfo)
+		SEC_OPTS+=(--security-opt mask=/proc/meminfo)
+	fi
 
 	# Mount options
 	NONRECURSIVE=bind-nonrecursive
@@ -453,16 +505,25 @@ if [[ -n $SKILL ]]; then
 	MOUNT_OPTS+=(--mount "type=bind,$(mount_source "$SKILL"),dst=/root/.agents/skills/sandbox/SKILL.md,readonly")
 fi
 
+# Offline networks use the runtime's embedded resolver.
+if [[ $OFFLINE == 1 ]]; then
+	if [[ $CONTAINERIZER == docker ]]; then
+		DNS_SERVERS=(127.0.0.11)
+	else
+		DNS_SERVERS=($("$CONTAINERIZER" network inspect --format '{{range .Subnets}}{{.Gateway}} {{end}}' "$NETWORK" 2>/dev/null))
+	fi
+fi
+
 # Add guard
 if [[ $GUARD == 1 ]]; then
 	# guard -> /opt/opencode-sandbox/guard
 	MOUNT_OPTS+=(--mount "type=bind,$(mount_source "$GUARD_BIN"),dst=/opt/opencode-sandbox/guard,readonly")
 	CONTAINER_OPTS+=(--entrypoint /opt/opencode-sandbox/guard)
-	CONTAINER_OPTS+=(--env OPENCODE_GUARD_LOG=/root/.local/share/opencode/guard-blocked.log)
-	CONTAINER_OPTS+=(--env OPENCODE_SANDBOX=1)
-	if [[ $OFFLINE == 1 ]]; then
-		CONTAINER_OPTS+=(--env OPENCODE_GUARD_OFFLINE=1)
-	fi
+	GUARD_DNS=""
+	for SERVER in "${DNS_SERVERS[@]}"; do
+		GUARD_DNS+="nameserver $SERVER"$'\n'
+	done
+	CONTAINER_OPTS+=(--env "OPENCODE_GUARD_DNS=$GUARD_DNS")
 	OPENCODE_OPTS=(opencode "${OPENCODE_OPTS[@]}")
 fi
 
@@ -481,10 +542,11 @@ CONTAINER_OPTS+=("${SEC_OPTS[@]}")
 CONTAINER_OPTS+=("${MOUNT_OPTS[@]}")
 RESOURCE_OPTS=()
 if [[ -n $MEM_LIMIT ]]; then
-	RESOURCE_OPTS+=(--memory-swap "$MEM_LIMIT" --env "OPENCODE_GUARD_MEMORY=$MEM_LIMIT")
+	RESOURCE_OPTS+=(--memory "$MEM_LIMIT" --memory-swap "$MEM_LIMIT")
 fi
 if [[ -n $CPUS_LIMIT ]]; then
-	RESOURCE_OPTS+=(--env "OPENCODE_GUARD_CPUS=$CPUS_LIMIT")
+	RESOURCE_OPTS+=(--cpus "$CPUS_LIMIT")
+	[[ $GUARD == 0 ]] || RESOURCE_OPTS+=(--env "OPENCODE_GUARD_CPUS=$CPUS_LIMIT")
 fi
 # --------------------------------------------------------------------------
 
@@ -546,7 +608,10 @@ y | Y | yes | Yes | YES)
 esac
 # --------------------------------------------------------------------------
 
-"$CONTAINERIZER" run --init --rm \
+RUN_OPTS=(--rm)
+[[ $GUARD == 1 ]] || RUN_OPTS+=(--init)
+
+"$CONTAINERIZER" run "${RUN_OPTS[@]}" \
 	-it \
 	--pull "$PULL" \
 	--hostname opencode \

@@ -1,3 +1,5 @@
 .opencode-sandbox/
 dist/
 /build/
+__pycache__/
+*.pyc

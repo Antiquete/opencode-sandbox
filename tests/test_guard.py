@@ -4,7 +4,7 @@ Each test runs a snippet under build/opencode-guard on this host's kernel
 using synthetic temporary files only — never host secrets. Docker-based
 integration is a separate concern; these pin the supervisor's mechanism:
 deny system-file content (including alias bypasses), keep normal I/O working,
-and spoof uname/sysinfo.
+and spoof uname.
 """
 import os
 import signal
@@ -34,9 +34,7 @@ class GuardTests(unittest.TestCase):
         )
         opencode.chmod(0o755)
         env = os.environ.copy()
-        env.pop("OPENCODE_GUARD_MEMORY", None)
         env.pop("OPENCODE_GUARD_CPUS", None)
-        env["OPENCODE_SANDBOX"] = "1"
         if env_extra:
             env.update(env_extra)
         env["PATH"] = f"{binary_dir}:{env['PATH']}"
@@ -47,33 +45,6 @@ class GuardTests(unittest.TestCase):
     def test_arguments_preserve_boundaries(self):
         result = self.guarded("import sys\nassert sys.argv[1:] == ['space value', '', 'a=b', '--flag']\n",
                               "space value", "", "a=b", "--flag")
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_identity_files_are_synthetic_and_sealed(self):
-        (self.base / 'hosts-alias').symlink_to('/etc/hosts')
-        result = self.guarded('''
-import os, mmap
-expected = {
-    '/etc/hosts': '127.0.0.1 localhost opencode\\n::1 localhost ip6-localhost opencode\\n',
-    '/etc/hostname': 'opencode\\n',
-    '/etc/resolv.conf': 'nameserver 1.1.1.1\\n',
-    'hosts-alias': '127.0.0.1 localhost opencode\\n::1 localhost ip6-localhost opencode\\n',
-}
-for path, text in expected.items():
-    if not os.path.exists(path):
-        continue
-    with open(path) as f:
-        assert f.read() == text, path
-        try:
-            os.write(f.fileno(), b'changed')
-        except OSError:
-            pass
-        else:
-            raise AssertionError('synthetic file writable')
-for path in ['/etc/machine-id', '/var/lib/dbus/machine-id']:
-    if os.path.exists(path):
-        assert open(path).read() == '0' * 32 + '\\n'
-''')
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_placeholder_is_rejected(self):
@@ -98,43 +69,27 @@ while True:
                 self.assertEqual(result.stdout.strip(), str(int(sig)))
 
     def test_direct_invocation_is_rejected(self):
-        env = os.environ.copy()
-        env.pop("OPENCODE_SANDBOX", None)
-        for marker in (None, "1"):
-            with self.subTest(marker=marker):
-                if marker:
-                    env["OPENCODE_SANDBOX"] = marker
-                result = subprocess.run(
-                    [str(GUARD), "opencode"], env=env,
-                    text=True, capture_output=True, timeout=5,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("run through opencode-sandbox", result.stderr)
-
-    def test_entrypoint_without_marker_is_rejected(self):
-        for marker in ("", "0"):
-            with self.subTest(marker=marker):
-                result = self.guarded("raise AssertionError('workload started')",
-                                      env_extra={"OPENCODE_SANDBOX": marker})
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("run through opencode-sandbox", result.stderr)
+        result = subprocess.run(
+            [str(GUARD), "opencode"], text=True, capture_output=True, timeout=5,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("run through opencode-sandbox", result.stderr)
 
     def test_host_metadata_and_aliases_denied(self):
         (self.base / "alias").symlink_to("/proc/cmdline")
-        (self.base / "stat-alias").symlink_to("/proc/self/stat")
         (self.base / "exe-alias").symlink_to("/proc/self/exe")
         (self.base / "net-alias").symlink_to("/sys/class/net")
         paths = ["/proc/cmdline", "/proc//cmdline", "/proc/./cmdline",
                  "/proc/partitions",
                  "/proc/diskstats", "/proc/modules", "/proc/version",
-                 "/proc/uptime", "/proc/loadavg",
+                 "/proc/loadavg",
                  "/proc/sys/kernel/random/boot_id", "/proc/self/mountinfo",
                  "/proc/self/mounts", "/proc/1/mountinfo",
                  "/proc/1/status", "/proc/1/maps", "/proc/1/environ",
                  "/proc/self/auxv", "/proc/self/wchan",
                  "/proc/thread-self/mountinfo", "/proc/mounts",
                  "/proc/self/root/proc/cmdline", str(self.base / "alias"),
-                 str(self.base / "stat-alias"), str(self.base / "exe-alias"),
+                 str(self.base / "exe-alias"),
                  "/sys/class/net", "/sys/fs/cgroup",
                  "/sys/devices/virtual/net", str(self.base / "net-alias"),
                  "/sys/kernel/kexec_loaded", "/sys/power/state"]
@@ -151,15 +106,11 @@ for path in sys.argv[1:]:
 ''', *paths)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_process_records_hide_boot_time_and_kernel_metadata(self):
+    def test_process_records_are_readable_for_guarded_tree(self):
         result = self.guarded('''import os, subprocess, sys
-paths = ['/proc/self/stat', '/proc/%d/stat' % os.getpid()]
-for path in paths:
-    fields = open(path).read().rsplit(')', 1)[1].split()
-    assert len(fields) == 50, fields
-    assert int(fields[19]) < 60 * os.sysconf('SC_CLK_TCK'), fields
-    for number in (7, 8, 9, 21, 25, 26, 27, 28, 29, 30, 35, 36, 37, 38, 39, 40, 41, 42):
-        assert fields[number - 3] == '0', (number, fields)
+for path in ('/proc/self/stat', '/proc/%d/stat' % os.getpid(),
+             '/proc/self/statm', '/proc/stat', '/proc/meminfo', '/proc/uptime'):
+    assert open(path).read(), path
 assert open('/proc/self/cmdline', 'rb').read()
 child = "import os; p='/proc/%d/stat'; assert open(p).read()" % os.getpid()
 subprocess.run([sys.executable, '-c', child], check=True)
@@ -169,17 +120,6 @@ except PermissionError:
     pass
 else:
     raise AssertionError('supervisor metadata exposed')
-''')
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_times_does_not_expose_host_uptime(self):
-        result = self.guarded('''import os, time
-before = os.times()
-assert 0 <= before.elapsed < 60, before
-time.sleep(0.05)
-after = os.times()
-assert after.elapsed >= before.elapsed, (before, after)
-assert after.user == after.system == after.children_user == after.children_system == 0
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -206,21 +146,30 @@ finally:
 ''', env_extra={'REA_TEST_OWNER': 'guarded-session'})
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_block_log_records_denials(self):
-        log = self.base / "guard-blocked.log"
-        code = '''import os
-try:
-    open('/proc/1/environ', 'rb')
-except OSError:
-    pass
-else:
-    raise AssertionError('supervisor environment exposed')
-'''
-        for _ in range(2):
-            result = self.guarded(code, env_extra={"OPENCODE_GUARD_LOG": str(log)})
-            self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(log.read_text().count("Blocked:/proc/1/environ"), 2)
-        self.assertFalse((self.base / "guard-blocked.0.log").exists())
+    def test_resolv_conf_is_synthetic_and_sealed(self):
+        (self.base / 'resolv-alias').symlink_to('/etc/resolv.conf')
+        result = self.guarded('''import os
+for path in ('/etc/resolv.conf', 'resolv-alias'):
+    with open(path) as f:
+        assert f.read() == 'nameserver 9.9.9.9\\nnameserver 8.8.8.8\\n', path
+        try:
+            os.write(f.fileno(), b'changed')
+        except OSError:
+            pass
+        else:
+            raise AssertionError('synthetic file writable')
+''', env_extra={"OPENCODE_GUARD_DNS": "nameserver 9.9.9.9\nnameserver 8.8.8.8\n"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_placeholder_program_is_executed(self):
+        env = os.environ.copy()
+        env.pop("OPENCODE_GUARD_CPUS", None)
+        result = subprocess.run(
+            ["/opt/opencode-sandbox/guard", "sh", "-c", "printf prelaunch-ok"],
+            executable=str(GUARD), cwd=self.base, env=env,
+            text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "prelaunch-ok")
 
     def test_file_policy_when_direct_memory_reads_are_denied(self):
         def deny_memory_reads():
@@ -252,25 +201,20 @@ for path in ('/proc/cmdline', 'blocked-alias'):
 ''', preexec_fn=deny_memory_reads)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_process_memory_statistics_are_sanitized(self):
-        log = self.base / 'guard-blocked.log'
+    def test_process_memory_statistics_are_readable(self):
         result = self.guarded('''import os
 os.symlink('/proc/%d/statm' % os.getpid(), 'statm-alias')
 for path in ('/proc/self/statm', 'statm-alias'):
-    for _ in range(100):
-        fields = list(map(int, open(path).read().split()))
-        assert len(fields) == 7 and all(n >= 0 for n in fields), fields
-        assert fields[0] >= fields[1] and fields[0] >= fields[5], fields
-        assert fields[2:5] == [0, 0, 0] and fields[6] == 0, fields
+    fields = list(map(int, open(path).read().split()))
+    assert len(fields) == 7 and all(n >= 0 for n in fields), fields
 try:
     open('/proc/%d/statm' % os.getppid())
 except PermissionError:
     pass
 else:
     raise AssertionError('supervisor memory statistics exposed')
-''', env_extra={'OPENCODE_GUARD_LOG': str(log)})
+''')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn('Blocked:/proc/self/statm', log.read_text())
 
     def test_open_arguments_on_protected_pages(self):
         result = self.guarded('''import ctypes, errno, mmap, os
@@ -350,7 +294,7 @@ finally:
         result = self.guarded('''import errno, os, subprocess, sys
 with open('state', 'w') as f: f.write('persistent')
 assert open('state').read() == 'persistent'
-for path in ('/proc/self/status', '/proc/self/exe',
+for path in ('/proc/self/status',
              '/proc/net/tcp', '/sys', '/sys/class/net', '/sys/fs/cgroup'):
     try:
         open(path)
@@ -392,96 +336,13 @@ raise SystemExit(0 if os.read(result_r, 1) == b'1' else 1)
 ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_uname_and_sysinfo_are_synthetic(self):
-        result = self.guarded('''import ctypes, os, sys
+    def test_uname_is_synthetic(self):
+        result = self.guarded('''import os
 u = os.uname()
 assert u.nodename == 'opencode', u
 assert u.release == '6.1.0-sandbox', u
-class Info(ctypes.Structure):
-    _fields_ = [('uptime', ctypes.c_long), ('loads', ctypes.c_ulong * 3),
-                ('totalram', ctypes.c_ulong), ('freeram', ctypes.c_ulong),
-                ('sharedram', ctypes.c_ulong), ('bufferram', ctypes.c_ulong),
-                ('totalswap', ctypes.c_ulong), ('freeswap', ctypes.c_ulong),
-                ('procs', ctypes.c_ushort), ('pad', ctypes.c_ushort),
-                ('totalhigh', ctypes.c_ulong), ('freehigh', ctypes.c_ulong),
-                ('mem_unit', ctypes.c_uint)]
-info = Info()
-assert ctypes.CDLL(None).sysinfo(ctypes.byref(info)) == 0
-assert info.totalram * info.mem_unit == int(sys.argv[1])
-assert info.uptime < 120
-''', os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_sysinfo_uses_configured_guard_memory(self):
-        code = '''import ctypes, sys
-class Info(ctypes.Structure):
-    _fields_ = [('uptime', ctypes.c_long), ('loads', ctypes.c_ulong * 3),
-                ('totalram', ctypes.c_ulong), ('freeram', ctypes.c_ulong),
-                ('sharedram', ctypes.c_ulong), ('bufferram', ctypes.c_ulong),
-                ('totalswap', ctypes.c_ulong), ('freeswap', ctypes.c_ulong),
-                ('procs', ctypes.c_ushort), ('pad', ctypes.c_ushort),
-                ('totalhigh', ctypes.c_ulong), ('freehigh', ctypes.c_ulong),
-                ('mem_unit', ctypes.c_uint)]
-info = Info()
-assert ctypes.CDLL(None).sysinfo(ctypes.byref(info)) == 0
-assert info.totalram * info.mem_unit == int(sys.argv[1])
-'''
-        capacity = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-        for memory, expected in (
-            ("512m", 512 * 1024**2), ("1.5GB", 3 * 1024**3 // 2),
-            ("4294967296", 4 * 1024**3), ("1t", 1024**4),
-            ("0", os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")),
-        ):
-            with self.subTest(memory=memory):
-                result = self.guarded(code, min(expected, capacity),
-                                      env_extra={"OPENCODE_GUARD_MEMORY": memory})
-                self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_meminfo_is_synthetic(self):
-        result = self.guarded('''import sys
-values = {}
-for line in open('/proc/meminfo'):
-    key, value = line.split(':', 1)
-    values[key] = value.split()[0]
-expected = str(int(sys.argv[1]) // 1024)
-assert values['MemTotal'] == expected, values
-assert values['MemFree'] == expected, values
-assert values['MemAvailable'] == expected, values
-assert values['SwapTotal'] == '0', values
-assert values['SwapFree'] == '0', values
-''', 512 * 1024**2, env_extra={"OPENCODE_GUARD_MEMORY": "512m"})
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_stat_is_synthetic(self):
-        (self.base / 'stat-file-alias').symlink_to('/proc/stat')
-        result = self.guarded('''import os, time
-cpus = len(os.sched_getaffinity(0))
-for path in ('/proc/stat', 'stat-file-alias'):
-    rows = {}
-    btime = None
-    for line in open(path):
-        fields = line.split()
-        if fields[0] == 'btime':
-            btime = int(fields[1])
-        elif fields[0].startswith('cpu'):
-            rows[fields[0]] = [int(value) for value in fields[1:]]
-    assert btime is not None, path
-    assert 0 <= time.time() - btime < 60, (path, btime)
-    assert len(rows) == cpus + 1, (path, len(rows), cpus)
-    for name, values in rows.items():
-        assert len(values) == 10, (path, name, values)
-        assert values[:3] == [0, 0, 0], (path, name, values)
-        assert values[3] >= 0, (path, name, values)
-        assert values[4:] == [0, 0, 0, 0, 0, 0], (path, name, values)
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_invalid_guard_memory_fails_startup(self):
-        for memory in ("", "1qq", "-1", "1e9999", "18446744073709551616", "99999p"):
-            with self.subTest(memory=memory):
-                result = self.guarded("raise AssertionError('workload started')", env_extra={"OPENCODE_GUARD_MEMORY": memory})
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("invalid OPENCODE_GUARD_MEMORY", result.stderr)
 
     def test_open_flags_umask_and_directory_descriptors(self):
         result = self.guarded('''import fcntl, os, stat
@@ -536,16 +397,17 @@ finally:
 ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_fifo_blocking_opens_fail_and_normal_io_continues(self):
+    def test_fifo_opens_follow_normal_semantics(self):
         result = self.guarded('''import errno, os
 os.mkfifo('pipe')
-for flags in (os.O_RDONLY, os.O_WRONLY):
-    try:
-        os.open('pipe', flags)
-    except OSError as e:
-        assert e.errno in (errno.EACCES, errno.EPERM, errno.ENXIO), e
-    else:
-        raise AssertionError('FIFO opened')
+fd = os.open('pipe', os.O_RDONLY | os.O_NONBLOCK)
+os.close(fd)
+try:
+    os.open('pipe', os.O_WRONLY | os.O_NONBLOCK)
+except OSError as e:
+    assert e.errno == errno.ENXIO, e
+else:
+    raise AssertionError('FIFO write-only opened without a reader')
 with open('normal', 'w') as f:
     f.write('still responsive')
 assert open('normal').read() == 'still responsive'
@@ -722,9 +584,7 @@ __attribute__((noreturn)) void _start(void) {
         if build.returncode:
             self.skipTest("cannot build i386 test binary: " + build.stderr)
         env = os.environ.copy()
-        env.pop("OPENCODE_GUARD_MEMORY", None)
         env.pop("OPENCODE_GUARD_CPUS", None)
-        env["OPENCODE_SANDBOX"] = "1"
         env["PATH"] = f"{binary_dir}:{env['PATH']}"
         result = subprocess.run(
             ["/opt/opencode-sandbox/guard", "opencode"],
@@ -740,30 +600,21 @@ __attribute__((noreturn)) void _start(void) {
                                   timeout=15)
             self.assertEqual(result.returncode, code, result.stderr)
 
-    def test_filesystem_capacity_is_synthetic(self):
-        result = self.guarded('''import os
-for path in ('.', '/', '/proc', '/dev'):
-    info = os.statvfs(path)
-    assert info.f_blocks == 1048576, info
-    assert info.f_bfree == 524288, info
-fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY)
-assert os.fstatvfs(fd).f_blocks == 1048576
-os.close(fd)
-for operation, error in [(lambda: os.statvfs('missing-volume'), 2),
-                         (lambda: os.fstatvfs(fd), 9),
-                         (lambda: os.fstatvfs(-100), 9)]:
-    try:
-        operation()
-    except OSError as e:
-        assert e.errno == error, e
-    else:
-        raise AssertionError('invalid filesystem request succeeded')
-''')
-        self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_affinity_is_synthetic(self):
         result = self.guarded('''import os, sys
 assert os.sched_getaffinity(0) == set(range(int(sys.argv[1])))
+try:
+    os.sched_getaffinity(999999)
+except ProcessLookupError:
+    pass
+else:
+    raise AssertionError('invalid pid accepted')
+try:
+    os.sched_getaffinity(os.getppid())
+except PermissionError:
+    pass
+else:
+    raise AssertionError('supervisor pid accepted')
 ''', len(os.sched_getaffinity(0)))
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -801,6 +652,8 @@ image = os.open('exe', os.O_RDONLY | os.O_CLOEXEC, dir_fd=root)
 with os.fdopen(image, 'rb') as f:
     actual = hashlib.sha256(f.read()).digest()
 with open(os.readlink('/proc/self/exe'), 'rb') as f:
+    assert actual == hashlib.sha256(f.read()).digest()
+with open('/proc/self/exe', 'rb') as f:
     assert actual == hashlib.sha256(f.read()).digest()
 for path in ('status', 'mountinfo', 'auxv', 'uid_map'):
     try:

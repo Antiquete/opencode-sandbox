@@ -25,14 +25,21 @@ if args[:1] == ["info"] and "--format" in args:
         print(os.environ.get("TEST_PODMAN_ROOTLESS", "true"))
     if os.environ.get(f"TEST_{runtime}_INFO_FORMAT_FAIL") == "1":
         sys.exit(1)
-elif args[:2] == ["network", "inspect"] and "--format" in args:
-    fmt = args[args.index("--format") + 1]
-    if "Driver" in fmt:
-        print(os.environ.get("TEST_NETWORK_DRIVER", "bridge"))
-    elif "Name" in fmt:
-        print(os.environ.get("TEST_NETWORK_NAME", args[-1]))
 elif args[:2] == ["network", "inspect"]:
     if os.environ.get("TEST_NET_MISSING") == "1":
+        sys.exit(1)
+    if "--format" in args:
+        fmt = args[args.index("--format") + 1]
+        if "Driver" in fmt:
+            print(os.environ.get("TEST_NETWORK_DRIVER", "bridge"))
+        elif "Name" in fmt:
+            print(os.environ.get("TEST_NETWORK_NAME", args[-1]))
+        elif "Internal" in fmt:
+            print(os.environ.get("TEST_NETWORK_INTERNAL", "true"))
+        elif "Gateway" in fmt:
+            print(os.environ.get("TEST_NETWORK_GATEWAY", "10.88.0.1"))
+elif args[:2] == ["network", "create"]:
+    if os.environ.get("TEST_NETWORK_CREATE_FAIL") == "1":
         sys.exit(1)
 elif args[:1] == ["images"] and "--format" in args:
     for tag in os.environ.get("TEST_IMAGE_TAGS", "").splitlines():

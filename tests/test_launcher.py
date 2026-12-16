@@ -75,6 +75,11 @@ class ExecutionTests(LauncherTestCase):
                 _, args = self.launch("docker", *options)
                 self.assertEqual(args[args.index("prelaunch") + 1], "opencode")
 
+    def test_guard_dns_environment(self):
+        _, args = self.launch("docker", "--container-dns=9.9.9.9",
+                              "--container-dns=8.8.8.8", guarded=True)
+        self.assertIn("OPENCODE_GUARD_DNS=nameserver 9.9.9.9\nnameserver 8.8.8.8\n", args)
+
     def test_summary_ignores_inherited_network_and_substring_lookalikes(self):
         for runtime in ("docker", "podman"):
             with self.subTest(runtime=runtime):
@@ -188,12 +193,58 @@ esac
         self.assertIn("--offline mode is only supported with guard", result.stderr)
         self.assertFalse(runs)
 
-    def test_offline_reaches_the_guard_environment(self):
+    def test_offline_uses_internal_network_and_dns(self):
         result, runs = self.launch("--runtime=docker", "--offline")
         self.assertEqual(result.returncode, 0, result.stderr)
         args = runs[0]
-        self.assertEqual(args[args.index("OPENCODE_GUARD_OFFLINE=1") - 1], "--env")
+        self.assertEqual(args[args.index("--network") + 1], "opencode-sandbox-internal")
+        self.assertIn("OPENCODE_GUARD_DNS=nameserver 127.0.0.11\n", args)
+        self.assertNotIn("OPENCODE_GUARD_OFFLINE=1", args)
         self.assertIn("Offline:ON", result.stdout)
+
+    def test_offline_creates_default_internal_network(self):
+        result, runs = self.launch("--runtime=docker", "--offline",
+                                   TEST_NET_MISSING="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertTrue(any(call[:2] == ["network", "create"] and
+                            call[-2:] == ["--internal", "opencode-sandbox-internal"]
+                            for call in calls))
+        self.assertEqual(runs[0][runs[0].index("--network") + 1],
+                         "opencode-sandbox-internal")
+
+    def test_offline_named_network_must_exist_and_be_internal(self):
+        result, runs = self.launch(
+            "--runtime=docker", "--offline=my-offline", TEST_NET_MISSING="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or not internal", result.stderr)
+        self.assertFalse(runs)
+        result, runs = self.launch(
+            "--runtime=docker", "--offline=my-offline",
+            TEST_NETWORK_INTERNAL="false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or not internal", result.stderr)
+        self.assertFalse(runs)
+        result, runs = self.launch("--runtime=docker", "--offline=my-offline")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runs[0][runs[0].index("--network") + 1], "my-offline")
+
+    def test_offline_rejects_host_and_shared_networks(self):
+        for network in ("host", "container:other", "ns:/proc/1/ns/net"):
+            with self.subTest(network=network):
+                result, runs = self.launch(
+                    "--runtime=docker", f"--offline={network}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("cannot use network", result.stderr)
+                self.assertFalse(runs)
+
+    def test_offline_overrides_container_network(self):
+        result, runs = self.launch(
+            "--runtime=docker", "--container-network=host", "--offline")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = runs[0]
+        networks = [args[i + 1] for i, arg in enumerate(args) if arg == "--network"]
+        self.assertEqual(networks[-1], "opencode-sandbox-internal")
 
     def test_newest_v2_image_is_resolved(self):
         curl = self.base / "bin/curl"
