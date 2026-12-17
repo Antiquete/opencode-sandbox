@@ -173,7 +173,7 @@ basic file information checks.
 | `/proc/stat`<br>Boot time and CPU counters | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |
 | `/proc/cpuinfo`<br>CPU model and features | Synthetic (guard) | Synthetic (guard) | Partial (runsc)\* |
 | `/proc/meminfo`<br>Memory budget and swap | Host** | Host** | Partial (runsc)\* |
-| `/proc/self/stat`, process records<br>Start time, CPU number, kernel fields | Exposed | Exposed | Synthetic (runsc) |
+| `/proc/self/stat`, process records<br>Start time, CPU number, kernel fields | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |
 | `/etc/resolv.conf`<br>Host resolver details | Synthetic (guard) | Synthetic (guard) | Partial (runsc) |
 | Sysfs and cgroup symlink targets<br>Device and cgroup paths | Denied (guard) | Denied (guard) | Blocked (tmpfs) |
 | `uname`<br>Kernel identity | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |

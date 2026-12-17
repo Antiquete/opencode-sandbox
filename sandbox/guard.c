@@ -239,12 +239,18 @@ static struct utsname sandbox_uname = {.sysname = "Linux",
 // -- Uptime --
 static struct timespec sandbox_start;
 static struct timespec sandbox_start_realtime;
+static unsigned long long sandbox_start_boot_ticks;
 static char uptime_text[128];
 
 static int setup_uptime(void) {
-    if (clock_gettime(CLOCK_MONOTONIC, &sandbox_start))
+    struct timespec boot;
+    if (clock_gettime(CLOCK_MONOTONIC, &sandbox_start) ||
+        clock_gettime(CLOCK_REALTIME, &sandbox_start_realtime) ||
+        clock_gettime(CLOCK_BOOTTIME, &boot))
         return -1;
-    return clock_gettime(CLOCK_REALTIME, &sandbox_start_realtime);
+    sandbox_start_boot_ticks = (unsigned long long)boot.tv_sec * 100ULL +
+                               (unsigned long long)boot.tv_nsec / 10000000ULL;
+    return 0;
 }
 
 static uint64_t sandbox_uptime_ns(void) {
@@ -304,6 +310,55 @@ static const char *stat_file_text(void) {
                  "softirq 0 0 0 0 0 0 0 0 0 0 0\n",
                  (long long)sandbox_start_realtime.tv_sec);
     return n < 0 || (size_t)n >= size - used ? NULL : stat_text;
+}
+
+// -- /proc/self/stat --
+static char process_stat_text_buf[1024];
+
+static const char *process_stat_text(int opened) {
+    char raw[1024];
+    ssize_t length = read(opened, raw, sizeof(raw) - 1);
+    if (length <= 0)
+        return NULL;
+    raw[length] = 0;
+    char *close = strrchr(raw, ')');
+    if (!close)
+        return NULL;
+    size_t used = (size_t)(close - raw + 1);
+    if (used >= sizeof(process_stat_text_buf))
+        return NULL;
+    memcpy(process_stat_text_buf, raw, used);
+    char *save = NULL;
+    char *token = strtok_r(close + 1, " \n", &save);
+    int field = 3;
+    while (token) {
+        char number[24];
+        const char *value = token;
+        if (field == 22) {
+            char *end;
+            unsigned long long start = strtoull(token, &end, 10);
+            if (end == token || *end)
+                return NULL;
+            start = start > sandbox_start_boot_ticks ?
+                    start - sandbox_start_boot_ticks : 0;
+            snprintf(number, sizeof(number), "%llu", start);
+            value = number;
+        } else if (field == 29 || field == 30 || field == 35 || field == 39) {
+            value = "0";
+        }
+        int n = snprintf(process_stat_text_buf + used,
+                         sizeof(process_stat_text_buf) - used, " %s", value);
+        if (n < 0 || (size_t)n >= sizeof(process_stat_text_buf) - used)
+            return NULL;
+        used += (size_t)n;
+        field++;
+        token = strtok_r(NULL, " \n", &save);
+    }
+    if (field <= 39 || used + 1 >= sizeof(process_stat_text_buf))
+        return NULL;
+    process_stat_text_buf[used++] = '\n';
+    process_stat_text_buf[used] = 0;
+    return process_stat_text_buf;
 }
 
 // -- /etc/resolv.conf --
@@ -469,7 +524,7 @@ static void build_filter(void) {
 // ---- File access policy ----
 
 static const char *const guarded_proc_files[] = {
-    "stat", "cmdline", "environ", "statm",
+    "cmdline", "environ", "statm",
 };
 
 static const char *const readable_proc_files[] = {
@@ -500,6 +555,15 @@ static int decide_open(int opened, uint64_t flags, pid_t tid) {
         const char *suffix = proc_path_suffix(path, &pid);
         if (suffix && *suffix == '/' && is_guarded_process(pid)) {
             const char *name = suffix + 1;
+            if (!strcmp(name, "stat")) {
+                const char *stat = process_stat_text(opened);
+                close(opened);
+                if (!stat) {
+                    errno = EACCES;
+                    return -1;
+                }
+                return sealed_memfd(stat);
+            }
             if (in_list(name, guarded_proc_files, ARRAY_SIZE(guarded_proc_files)))
                 return opened;
         }

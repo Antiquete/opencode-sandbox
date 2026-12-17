@@ -147,6 +147,23 @@ assert abs(int(fields['btime'][0]) - (time.time() - uptime)) <= 2, fields['btime
 ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_process_stat_is_synthetic(self):
+        result = self.guarded('''import os
+data = open('/proc/self/stat').read()
+close = data.rfind(')')
+assert close > 0, data
+fields = data[close + 1:].split()
+assert len(fields) >= 50, fields
+starttime = int(fields[22 - 3])
+processor = int(fields[39 - 3])
+uptime = float(open('/proc/uptime').read().split()[0])
+assert 0 <= starttime <= uptime * 100 + 100, (starttime, uptime)
+assert processor == 0, processor
+for field in (29, 30, 35):
+    assert fields[field - 3] == '0', (field, fields[field - 3])
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_process_records_are_readable_for_guarded_tree(self):
         result = self.guarded('''import os, subprocess, sys
 for path in ('/proc/self/stat', '/proc/%d/stat' % os.getpid(),
