@@ -173,16 +173,16 @@ basic file information checks.
 | `/proc/stat`<br>Boot time and CPU counters | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |
 | `/proc/cpuinfo`<br>CPU model and features | Synthetic (guard) | Synthetic (guard) | Partial (runsc)\* |
 | `/proc/meminfo`<br>Memory budget and swap | Host** | Host** | Partial (runsc)\* |
-| `/proc/self/stat`, process records<br>Start time, CPU number, kernel fields | Host** | Host** | Synthetic (runsc) |
+| `/proc/self/stat`, process records<br>Start time, CPU number, kernel fields | Exposed | Exposed | Synthetic (runsc) |
 | `/etc/resolv.conf`<br>Host resolver details | Synthetic (guard) | Synthetic (guard) | Partial (runsc) |
 | Sysfs and cgroup symlink targets<br>Device and cgroup paths | Denied (guard) | Denied (guard) | Blocked (tmpfs) |
 | `uname`<br>Kernel identity | Synthetic (guard) | Synthetic (guard) | Synthetic (runsc) |
-| `sysinfo`<br>Memory capacity and uptime | Host** | Host** | Partial (runsc)\* |
-| `sched_getaffinity`<br>Available CPUs | Host** | Host** | Host** |
+| `sysinfo`<br>Memory capacity and load | Host** | Host** | Partial (runsc)\* |
+| `sched_getaffinity`<br>Available CPUs | Host** | Host** | Exposed |
 | `statfs`/`fstatfs`<br>Filesystem capacity and type | Host** | Host** | Synthetic (runsc) |
-| `times`<br>Elapsed clock | Host** | Host** | Synthetic (runsc) |
-| `CPUID`<br>CPU model, vendor, features | Host** | Host** | Host** |
-| vDSO clocks, `sched_getcpu`<br>Host uptime and CPU number | Host** | Host** | Host** |
+| `times`<br>Elapsed clock | Exposed | Exposed | Synthetic (runsc) |
+| `CPUID`<br>CPU model, vendor, features | Exposed | Exposed | Exposed |
+| vDSO clocks, `sched_getcpu`<br>Host uptime and CPU number | Exposed | Exposed | Exposed |
 
 \* **gVisor notes (runsc, Systrap):**
 - `/proc/cpuinfo`
